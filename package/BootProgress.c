@@ -109,6 +109,79 @@ extern volatile uint32_t armcpu_audit_tid __attribute__((weak_import));
 // the single stage row and is overwritten by the next stage; these survive.
 extern volatile uint32_t qcom_emmc_stage __attribute__((weak_import));
 extern volatile int32_t qcom_emmc_err __attribute__((weak_import));
+// Scratch Data mount observations (bsd/kern/kern_exec.c, native_owner_data_*).
+// Weak: a build without XNU_OWNER_DATA_MOUNT simply omits the data rows.
+extern volatile int native_owner_data_stage __attribute__((weak_import));
+extern volatile int native_owner_data_status __attribute__((weak_import));
+extern volatile int native_owner_data_readonly __attribute__((weak_import));
+extern volatile int native_owner_data_mount_error __attribute__((weak_import));
+extern volatile int native_owner_data_var_error __attribute__((weak_import));
+extern volatile int native_owner_data_dev_error __attribute__((weak_import));
+extern volatile int native_owner_data_md_error __attribute__((weak_import));
+extern volatile int native_owner_data_seed_magic __attribute__((weak_import));
+extern volatile int native_owner_data_seed_error __attribute__((weak_import));
+extern volatile int native_owner_data_device __attribute__((weak_import));
+extern volatile uint64_t native_owner_data_seed_base __attribute__((weak_import));
+extern volatile uint64_t native_owner_data_seed_size __attribute__((weak_import));
+extern char native_owner_data_root_type[32] __attribute__((weak_import));
+extern volatile int native_owner_data_md0_busy __attribute__((weak_import));
+extern char native_owner_data_device_path[64] __attribute__((weak_import));
+extern volatile uint64_t native_owner_data_md0_base __attribute__((weak_import));
+extern volatile uint64_t native_owner_data_md0_size __attribute__((weak_import));
+extern volatile int native_owner_data_private_error __attribute__((weak_import));
+extern volatile int native_owner_data_devfs_probe __attribute__((weak_import));
+extern volatile int native_owner_data_devfs_mount_error __attribute__((weak_import));
+extern volatile int r11_block_state __attribute__((weak_import));
+extern volatile int r11_block_stage __attribute__((weak_import));
+extern volatile int r11_match_stage __attribute__((weak_import));
+extern volatile int native_owner_data_apfs_error __attribute__((weak_import));
+extern volatile int r11_publish_calls __attribute__((weak_import));
+extern volatile unsigned long long r11_publish_part_n __attribute__((weak_import));
+extern volatile int r11_wd_state __attribute__((weak_import));
+extern volatile int r11_wd_ticks __attribute__((weak_import));
+extern volatile int qcom_emmc_dbg_bmajor __attribute__((weak_import));
+extern volatile int qcom_emmc_dbg_cmajor __attribute__((weak_import));
+extern volatile int qcom_emmc_dbg_stage __attribute__((weak_import));
+extern volatile int native_owner_data_kmount_stage __attribute__((weak_import));
+extern volatile int native_owner_data_varsym_error __attribute__((weak_import));
+extern volatile int native_owner_data_launchd_error __attribute__((weak_import));
+extern volatile int native_owner_rootdev_read_error __attribute__((weak_import));
+extern volatile int native_owner_rootdev_nxsb __attribute__((weak_import));
+extern volatile int native_owner_rootdev_mount_error __attribute__((weak_import));
+extern volatile int native_owner_rootdev_private_var __attribute__((weak_import));
+extern volatile uint32_t native_owner_rootdev_block_size __attribute__((weak_import));
+extern volatile uint64_t native_owner_rootdev_block_count __attribute__((weak_import));
+// APFS kext load/registration (bsd/kern/bsd_init.c, boot arg offline-apfs-load=1).
+extern volatile int native_apfs_load_status __attribute__((weak_import));
+extern volatile uint32_t native_apfs_registered __attribute__((weak_import));
+extern volatile int native_owner_vfs_apfs __attribute__((weak_import));
+extern volatile int native_owner_kext_count __attribute__((weak_import));
+extern volatile int native_owner_apfs_state __attribute__((weak_import));
+extern volatile uint32_t native_owner_apfs_flags __attribute__((weak_import));
+extern volatile int native_owner_effaceable_state __attribute__((weak_import));
+extern volatile uint32_t native_owner_effaceable_flags __attribute__((weak_import));
+extern volatile int native_apfs_start_status_store __attribute__((weak_import));
+extern volatile int native_apfs_load_status_store __attribute__((weak_import));
+extern volatile int native_apfs_force_status_store __attribute__((weak_import));
+extern volatile int native_apfs_vfs_rename_store __attribute__((weak_import));
+extern volatile int native_apfs_register_store __attribute__((weak_import));
+extern volatile int native_apfs_mountroot_store __attribute__((weak_import));
+extern volatile int native_root_loop_entries __attribute__((weak_import));
+extern volatile int native_root_loop_apfs_seen __attribute__((weak_import));
+extern volatile int native_root_loop_apfs_flags __attribute__((weak_import));
+extern volatile int native_root_apfs_tried __attribute__((weak_import));
+extern volatile int native_root_apfs_error __attribute__((weak_import));
+extern volatile int native_root_attempt_error __attribute__((weak_import));
+extern char native_root_attempt_name[16] __attribute__((weak_import));
+extern char native_apfs_vfs_renamed_from_store[16] __attribute__((weak_import));
+extern volatile uint64_t native_vfs_fsname_ptr __attribute__((weak_import));
+extern char r11_match_svc_name[40] __attribute__((weak_import));
+extern volatile int native_vfs_fsadd_calls __attribute__((weak_import));
+extern volatile uint64_t native_vfs_fsadd_lr __attribute__((weak_import));
+extern volatile int native_vfs_fsadd_result __attribute__((weak_import));
+extern char native_vfs_fsadd_name[16] __attribute__((weak_import));
+
+extern volatile int native_apfs_start_found __attribute__((weak_import));
 
 extern volatile uint64_t qcom_emmc_blocks __attribute__((weak_import));
 extern volatile unsigned int qcom_emmc_lasterr __attribute__((weak_import));
@@ -412,7 +485,8 @@ static void capture(unsigned row, const char *text) {
 }
 static void line(unsigned row, const char *text, uint32_t color) {
   capture(row,text);
-  if (panel_minimal && row > 3 && !(row >= 16 && row <= 23)) return;
+  /* 14/15 are the two rows between the eMMC verdict and the console bar: the Data bring-up rows live there. */
+  if (panel_minimal && row > 3 && !(row >= 14 && row <= 23)) return;
   // Reserve the last diagnostic row for a readable independent pulse.
   if(row==47 && __atomic_load_n(&pulse.ready,__ATOMIC_ACQUIRE))return;
   bp_line(&display,row,text,color);
@@ -516,6 +590,15 @@ static void draw(unsigned now) {
   if (&qcom_emmc_part_row) {
     snprintf(b,sizeof(b),"part %s",qcom_emmc_part_row);
     line(3,b,0xff88ff88);
+  }
+  /* r11-panel-minimal drops the stage row (5), which is the one line that says
+   * where a boot stopped. When the eMMC verdict never arrived -- the panel then
+   * shows an empty "part" row -- put the last stage text on its row instead. */
+  if (!(&qcom_emmc_part_ok && qcom_emmc_part_ok)) {
+    unsigned last_stage = visible->history_count ? (visible->history_count-1)%BP_HISTORY : 0;
+
+    snprintf(b,sizeof(b),"stage: %.96s",visible->history[last_stage].text);
+    line(3,b,0xffff6666);
   }
   /* boot-irq54: the data-phase instruments get row 3 to themselves, in place of the
    * static TCR/TTBR/SCTLR text. bs/bc = BLOCK_SIZE/BLOCK_COUNT read back, dat = the four
@@ -626,6 +709,80 @@ static void draw(unsigned now) {
   }
   unsigned latest = visible->history_count ? (visible->history_count-1)%BP_HISTORY : 0;
   snprintf(b,sizeof(b),"stage: %.106s",visible->history[latest].text); line(5,b,0xff00ffff);
+  /* Scratch Data (/private/var) bring-up. kern_exec.c's
+   * native_owner_data_prepare() records one number per step that can refuse on
+   * its own (patches/xnu/zzzz-data-mount-standalone.patch), so this pair says
+   * which end of the chain is missing instead of only that mount() said ENOENT:
+   *   st   step reached: 1 seed accepted, 2 about to mount, 3 mounted,
+   *       4 mounted and verified read-write APFS
+   *   err  final status of the step (0 = /private/var is the Data volume)
+   *   mnt  mount(2)'s own return value
+   *   var  vnode_lookup("/private/var") on the eMMC root    (mount point)
+   *   dev  vnode_lookup("/dev/mdN") of the Data seed       (device node)
+   *   mdr  1 = mdevadd()/mdevlookup() refused the seed
+   *   mg   seed's APFS NXSB superblock found (0 = not the image we think)
+   *   sd   seed source: 1 = /chosen/memory-map/RAMDisk missing, 2 = bad range,
+   *        3 = outside kernel-managed DRAM
+   *   ro   1 = the mount came back read-only
+   * The weak imports keep this row out of any build without the Data code. */
+  /* Rows 14/15: r11-panel-minimal paints only rows 0..3 and 16..23 (line() drops the rest) and the console bar takes
+   * 16, so the two rows just above it are the only free, visible place for the Data bring-up state. */
+  if (&native_owner_data_stage) {
+    /* vp = vnode_lookup("/private/var") on the boot root, pv = lookup("/private"),
+     * fc/fn = the last vfs_fsadd (the apfs registration). */
+    /* de = vnode_lookup(device path), mg/mdr = APFS magic and md add result,
+     * fc/fn = the last vfs_fsadd (the apfs registration). */
+    snprintf(b,sizeof(b),"data1 st=%d err=%d vp=%d de=%d bs=%d wt=%d fn=%.4s",
+      native_owner_data_stage, native_owner_data_status,
+      native_owner_data_var_error, native_owner_data_dev_error,
+      &r11_block_stage ? r11_block_stage : -99,
+      &r11_wd_ticks ? r11_wd_ticks : -9,
+      &native_vfs_fsadd_name ? native_vfs_fsadd_name : "?");
+    line(14,b,0xffffffff);
+    /* The eMMC root volume, probed independently of vfs_mountroot (see
+     * native_owner_data_probe_rootdev): rde = buf_meta_bread of block 0, nx = its
+     * NXSB magic, rbs/rbc = container block size and count, rme = a plain
+     * mount("apfs","/dev/emmcroot0","/dev"), rpv = /dev/private/var inside that
+     * volume. rt is the root the kernel actually mounted (mockfs = fallback). */
+    /* va/ks/ef are the kext registry at Data time: va = "apfs" in the vfs table,
+     * ks/kf = its registry state and flags, ef = AppleEffaceableStorage's (apfs
+     * lists it in OSBundleLibraries, so its start gates apfs). nx/rde are block
+     * 0 of the root device: the container superblock the eMMC window should
+     * start with. */
+    /* va = "apfs" in the vfs table at Data time, ks/kf = its registry state,
+     * as = the OSReturn of the explicit start bsd_init performs before
+     * vfs_mountroot (found, status), rt = the root the kernel mounted. */
+    /* al = strlen of the command line the kernel actually received; sk/rd = whether
+     * the tail arguments (r11-emmc-skip, rd=md0) arrived at all. Measured here, in
+     * the panel thread, so it is visible even when the boot stops before
+     * load_init_program. va = "apfs" in the vfs table, fs = forced start. */
+    {
+      extern char *PE_boot_args(void);
+      static int alen = -1, has_skip = -1, has_rd = -1;
+
+      if (alen < 0) {
+        const char *a = PE_boot_args();
+
+        alen = (a && *a) ? (int)strlen(a) : 0;
+        /* strstr is not in the kernel C library: plain substring scan. */
+        if (a) {
+          for (const char *w = a; *w; w++) {
+            if (!strncmp(w, "r11-emmc-skip", 13)) { has_skip = 1; }
+            if (!strncmp(w, "rd=md0", 6)) { has_rd = 1; }
+          }
+        }
+        if (has_skip < 0) { has_skip = 0; }
+        if (has_rd < 0) { has_rd = 0; }
+      }
+      snprintf(b,sizeof(b),"data2 pc=%d pn=%llu es=%d bd=%d/%d",
+        &r11_publish_calls ? r11_publish_calls : -1,
+        &r11_publish_part_n ? r11_publish_part_n : 0ULL,
+        &qcom_emmc_dbg_stage ? qcom_emmc_dbg_stage : -97,
+        &qcom_emmc_dbg_bmajor ? qcom_emmc_dbg_bmajor : -98,
+        &qcom_emmc_dbg_cmajor ? qcom_emmc_dbg_cmajor : -98);
+    }
+    line(15,b,0xff88ff88);
+  }
   if(!__atomic_exchange_n(&exit_lock,1,__ATOMIC_ACQUIRE)) {
     exit_snapshot=exit_records;
     __atomic_store_n(&exit_lock,0,__ATOMIC_RELEASE);
@@ -642,10 +799,12 @@ static void draw(unsigned now) {
     line(6+i,b,0xff00ffff);
   }
   first = sample_count > 8 ? sample_count-8 : 0;
+  /* Minimal mode paints rows 14/15 with the Data bring-up state (see below); the PC samples keep rows 12..15 in the
+   * full panel only. */
   for (unsigned i=0;i<4;++i) {
     struct pc_sample *a=&samples[(first+i*2)%8],*c=&samples[(first+i*2+1)%8];
     snprintf(b,sizeof(b),"PC %us p%d %.10s %llx/%x | %us p%d %.10s %llx/%x",a->second,a->pid,a->name,a->pc,(unsigned)a->psr,c->second,c->pid,c->name,c->pc,(unsigned)c->psr);
-    line(12+i,b,0xffaaaaaa);
+    if (!panel_minimal) line(12+i,b,0xffaaaaaa);
   }
   bar(16," Kernel console (latest lines; an IRQ-off hard lock stops refresh)",0xffffff00,BP_BAR_SECTION);
   {
@@ -1081,6 +1240,29 @@ void boot_progress_init(void) {
   }
   if (PE_parse_boot_argn("boot-diag-resume",&resume_after,sizeof(resume_after)) && (resume_after<5 || resume_after>3600)) resume_after=0;
   boot_progress_stage("PE initialized; early native mappings");
+  /*
+   * Mi 6X (UniXNU-wayne) publishes its eMMC storage device here, in the platform hook
+   * that runs before Mach IPC: package/ShengPlatformPower.cpp's sheng_pmgr_run() does
+   * "wayne_emmc_run(); wayne_block_run();" as its first two statements, and the block
+   * driver records that the storage class registration is only legal in this phase --
+   * later it hangs inside the device's base constructor chain. Gate it so a bad early
+   * probe cannot cost the boot its panel: r11-early-emmc=1.
+   */
+  {
+    extern int qcom_emmc_early_probe(void) __attribute__((weak_import));
+    extern int r11_block_publish(void) __attribute__((weak_import));
+    extern int PE_parse_boot_argn(const char *, void *, int);
+    int early = 0;
+
+    if (PE_parse_boot_argn("r11-early-emmc", &early, sizeof(early)) && early &&
+        qcom_emmc_early_probe && r11_block_publish) {
+      boot_progress_stage("r11: early eMMC probe");
+      (void)qcom_emmc_early_probe();
+      boot_progress_stage("r11: early storage publish");
+      (void)r11_block_publish();
+      boot_progress_stage("r11: early storage publish returned");
+    }
+  }
 }
 void boot_progress_bind(uintptr_t base,unsigned w,unsigned h,unsigned rb,unsigned depth) {
   if (!enabled || !take()) return;
@@ -1771,6 +1953,21 @@ static void monitor(void *arg, wait_result_t result) {
       unsigned capturing=__atomic_load_n(&boot_process_busy,__ATOMIC_ACQUIRE);
       if(attempt!=capture_attempt || !capturing)capture_at=now;
       capture_attempt=attempt;process_capture_age=capturing?now-capture_at:0;
+    }
+    /*
+     * Publish the eMMC APFS container media from here, once, as soon as the driver
+     * has its partition window. This thread is demonstrably running (the panel's
+     * time= advances), whereas the bsd_init watchdog thread stops making progress
+     * after its first IOSleep and never sees the window.
+     */
+    {
+      static int publish_done;
+      extern int r11_block_publish(void) __attribute__((weak_import));
+
+      if (!publish_done && r11_block_publish && &qcom_emmc_part_n && qcom_emmc_part_n) {
+        publish_done = 1;
+        (void)r11_block_publish();
+      }
     }
     refresh(seconds());
     assert_wait_timeout((event_t)&thread_count,THREAD_UNINT,1000,NSEC_PER_MSEC);

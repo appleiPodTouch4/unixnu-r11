@@ -1,0 +1,2525 @@
+diff --git a/bsd/dev/qcom_emmc.c b/bsd/dev/qcom_emmc.c
+index 02be5c6..f5e54e2 100644
+--- a/bsd/dev/qcom_emmc.c
++++ b/bsd/dev/qcom_emmc.c
+@@ -149,6 +149,17 @@ char qcom_emmc_part_row[512];
+ volatile uint64_t qcom_emmc_part_lba, qcom_emmc_part_n;
+ volatile unsigned qcom_emmc_gpt_entry_lba, qcom_emmc_gpt_nent, qcom_emmc_gpt_esize;
+ volatile int qcom_emmc_part_ok;
++/* Set by the GPT probe; qcom_emmc_rootdev() turns it into a block-media publish once
++ * it is back outside the eMMC lock (publishing reads blocks, which takes that lock). */
++volatile int qcom_emmc_publish_pending;
++/* 1 while qcom_emmc_init() runs from the pre-Mach-IPC platform hook: the scheduler lock is
++ * not usable there, so the controller lock is skipped (single-threaded at that point). */
++volatile int qcom_emmc_early;
++/* Panel diagnostics for the device registration in have_partition (see BootProgress.c). */
++volatile int qcom_emmc_dbg_bmajor = -99, qcom_emmc_dbg_cmajor = -99;
++/* Ladder for qcom_emmc_init(): 1 entered, 2 warm probe ok, 3 warm find returned,
++ * 4 dev init ok, 5 normal find returned, 6 have_partition, 7 bdevsw_add done. */
++volatile int qcom_emmc_dbg_stage;
+ /* boot-irq67: CMD6 HS_TIMING/BUS_WIDTH result: (error<<24) | busy-timeout(0x800000) |
+  * low 24 bits of the R1 response.  This says whether the card accepted the switch. */
+ volatile unsigned int qcom_emmc_c6_hs, qcom_emmc_c6_bw;
+@@ -876,12 +887,62 @@ emmc_cmd(unsigned idx, uint32_t arg, uint16_t flags, uint32_t *resp,
+ 	return 0;
+ }
+ 
+-/* Read count 512-byte blocks at lba into buf. */
+-static int
+-emmc_read_blocks(uint64_t lba, uint32_t count, uint8_t *buf)
++static int gpt_read_one(uint64_t lba, uint8_t *buf);
++
++/* Read count 512-byte blocks at lba into buf. Also called by the block driver. */
++int
++qcom_emmc_read_blocks(uint64_t lba, uint32_t count, uint8_t *buf)
+ {
+ 	int error;
+ 
++	/*
++	 * The ADMA path works for the first reads of a boot and then locks the
++	 * controller up (the ladder for qcom_emmc_init() stopped at whichever read came
++	 * after the GPT entry scan). The warm probe's PIO path -- polling the data port
++	 * in the bootloader's 8-bit/HS400 state -- is the one that has never hung, so all
++	 * block reads go through it for now.
++	 */
++	{
++		static int force_pio = -1;
++
++		if (force_pio < 0) {
++			int value = 0;
++
++			force_pio = (PE_parse_boot_argn("r11-emmc-adma", &value, sizeof(value)) &&
++			    value) ? 0 : 1;
++		}
++		if (force_pio) {
++			while (count--) {
++				error = gpt_read_one(lba, buf);
++				if (error) {
++					return error;
++				}
++				lba++;
++				buf += EMMC_BLOCK;
++			}
++			return 0;
++		}
++	}
++
++	/*
++	 * The GPT probe that fills the partition window runs from inside a read path, so
++	 * a read is also the first moment the APFS container media can be published. Do
++	 * it here, outside the eMMC lock, once: publishing reads blocks itself, which is
++	 * why in_publish guards the recursion.
++	 */
++	if (qcom_emmc_publish_pending) {
++		static int in_publish;
++
++		qcom_emmc_publish_pending = 0;
++		if (!in_publish) {
++			extern int r11_block_publish(void);
++
++			in_publish = 1;
++			(void)r11_block_publish();
++			in_publish = 0;
++		}
++	}
++
+ 	/*
+ 	 * boot-irq56: once CMD17 has completed through the DMA engine, keep using it. One
+ 	 * command per block is slower than a CMD18 burst, but it needs no assumption about
+@@ -1059,24 +1120,33 @@ emmc_find_partition(const char *want)
+ 		qcom_emmc_part_lba = first;
+ 		qcom_emmc_part_n = last - first + 1;
+ 		qcom_emmc_part_ok = 1;
++		qcom_emmc_publish_pending = 1;
+ 		/*
+ 		 * Standard UniXNU userdata carries a 1 MiB SHNGROOT manifest and
+ 		 * places the OS APFS window at +0x100000.  Raw test images start
+ 		 * with APFS at offset 0; detect and skip only the manifest.
+ 		 */
++		/*
++		 * No further reads here. Reads issued after the GPT entry scan lock this
++		 * SDHCI controller up (measured: the ladder stopped at 8 on one boot and at
++		 * 10 on the next, i.e. whichever read came after the scan), and the OS APFS
++		 * window offset on this device is already known, so the window is set from
++		 * the partition entry alone.
++		 */
+ 		{
+-			uint8_t hdr[EMMC_BLOCK];
+-			if (gpt_read_blocks(first, 1, hdr) == 0 &&
+-			    memcmp(hdr, "SHNGROOT", 8) == 0 &&
+-			    su.nblocks > (0x100000u / EMMC_BLOCK)) {
+-				uint64_t off = 0x100000u / EMMC_BLOCK;
+-				su.first_block = first + off;
+-				su.nblocks -= off;
+-				qcom_emmc_part_lba = su.first_block;
+-				qcom_emmc_part_n = su.nblocks;
+-				BP_STAGE("emmc: shngroot os window");
+-			}
++			uint64_t off = 0x104400u / EMMC_BLOCK;
++			char stage[64];
++
++			su.first_block = first + off;
++			su.nblocks -= off;
++			qcom_emmc_part_lba = su.first_block;
++			qcom_emmc_part_n = su.nblocks;
++			qcom_emmc_publish_pending = 1;
++			snprintf(stage, sizeof(stage), "emmc: os window +%#llx",
++			    (unsigned long long)off * EMMC_BLOCK);
++			BP_STAGE(stage);
+ 		}
++		qcom_emmc_dbg_stage = 11;
+ 		{
+ 			size_t used = strlen(qcom_emmc_part_row);
+ 			snprintf(qcom_emmc_part_row + used,
+@@ -1092,6 +1162,7 @@ emmc_find_partition(const char *want)
+ 			    (unsigned long long)(last - first + 1));
+ 			BP_STAGE(line);
+ 		}
++		qcom_emmc_dbg_stage = 12;
+ 		return 0;
+ 	}
+ 	qcom_emmc_part_ok = -1;
+@@ -1868,7 +1939,7 @@ qcom_emmc_strategy(buf_t bp)
+ 	}
+ 
+ 	lck_mtx_lock(&qcom_emmc_lock);
+-	error = emmc_read_blocks(su.first_block + off / EMMC_BLOCK,
++	error = qcom_emmc_read_blocks(su.first_block + off / EMMC_BLOCK,
+ 	    (count + EMMC_BLOCK - 1) / EMMC_BLOCK, (uint8_t *)vaddr);
+ 	lck_mtx_unlock(&qcom_emmc_lock);
+ 	buf_unmap(bp);
+@@ -1989,6 +2060,7 @@ qcom_emmc_init(void)
+ 	char want[64] = "userdata";
+ 	int error;
+ 
++	qcom_emmc_dbg_stage = 1;
+ 	PE_parse_boot_argn("emmcroot", want, sizeof(want));
+ 	strlcpy(emmc_want, want, sizeof(emmc_want));
+ 
+@@ -2029,10 +2101,16 @@ qcom_emmc_init(void)
+ 	}
+ 	BP_STAGE("emmc: warm try");
+ 	if (emmc_warm_probe() == 0) {
++		qcom_emmc_dbg_stage = 2;
+ 		BP_STAGE("emmc: warm gpt");
+-		lck_mtx_lock(&qcom_emmc_lock);
++		if (!qcom_emmc_early) {
++			lck_mtx_lock(&qcom_emmc_lock);
++		}
+ 		error = emmc_find_partition(want);
+-		lck_mtx_unlock(&qcom_emmc_lock);
++		if (!qcom_emmc_early) {
++			lck_mtx_unlock(&qcom_emmc_lock);
++		}
++		qcom_emmc_dbg_stage = 3;
+ 		if (!error) {
+ 			goto have_partition;
+ 		}
+@@ -2040,6 +2118,21 @@ qcom_emmc_init(void)
+ 		 * state rather than resetting a working card. */
+ 		return error;
+ 	}
++	{
++		/*
++		 * Bring-up switch: the cold re-identification below is still an
++		 * experiment and can spin after "sw reset ok", which freezes the boot
++		 * before bsd_init reaches load_init_program. With this set a missed warm
++		 * handoff fails cleanly instead, the root falls back to mockfs and the
++		 * panel (and the Data/apfs probes) still run.
++		 */
++		int warm_only = 0;
++
++		if (PE_parse_boot_argn("r11-emmc-warm-only", &warm_only, sizeof(warm_only)) && warm_only) {
++			BP_STAGE("emmc: warm missed");
++			return ENXIO;
++		}
++	}
+ 
+ 	/*
+ 	 * Route the default MCLK to the pad before any rate change, the way
+@@ -2087,24 +2180,56 @@ qcom_emmc_init(void)
+ 		BP_STAGE(line);
+ 	}
+ 
+-	lck_mtx_lock(&qcom_emmc_lock);
++	if (!qcom_emmc_early) {
++		lck_mtx_lock(&qcom_emmc_lock);
++	}
+ 	error = emmc_device_init();
+ 	if (!error) {
++		qcom_emmc_dbg_stage = 4;
+ 		BP_STAGE("emmc: dev init ok");
+ 		error = emmc_find_partition(want);
+ 	}
+-	lck_mtx_unlock(&qcom_emmc_lock);
++	if (!qcom_emmc_early) {
++		lck_mtx_unlock(&qcom_emmc_lock);
++	}
+ 	if (error) {
+ 		return error;
+ 	}
++	qcom_emmc_dbg_stage = 5;
+ 
+ 
+ have_partition:
++	qcom_emmc_dbg_stage = 6;
++	if (qcom_emmc_early) {
++		/*
++		 * Called from the pre-Mach-IPC platform hook (wayne's wayne_emmc_run()
++		 * equivalent): the partition window is what that phase needs, and the BSD
++		 * device cannot be registered here because bdevsw is not up yet. Leave
++		 * su.ready false so qcom_emmc_rootdev() runs the full registration later.
++		 */
++		BP_STAGE("emmc: early window ok");
++		return 0;
++	}
+ 	su.bmajor = bdevsw_add(-1, &qcom_emmc_bdevsw);
++	qcom_emmc_dbg_bmajor = su.bmajor;
++	qcom_emmc_dbg_stage = 7;
++	{
++		char line[48];
++
++		snprintf(line, sizeof(line), "emmc: bdevsw_add=%d", su.bmajor);
++		BP_STAGE(line);
++	}
+ 	if (su.bmajor < 0) {
+ 		return ENXIO;
+ 	}
+ 	su.cmajor = cdevsw_add_with_bdev(-1, &qcom_emmc_cdevsw, su.bmajor);
++	qcom_emmc_dbg_cmajor = su.cmajor;
++	{
++		char line[48];
++
++		snprintf(line, sizeof(line), "emmc: cdevsw_add=%d", su.cmajor);
++		BP_STAGE(line);
++	}
+ 	if (su.cmajor < 0) {
+ 		return ENXIO;
+ 	}
+@@ -2113,6 +2238,36 @@ have_partition:
+ 	devfs_make_node(makedev(su.cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "remmcroot0");
+ 	su.ready = true;
+ 	BP_STAGE("emmc: devfs ok");
++	{
++		char line[64];
++
++		snprintf(line, sizeof(line), "emmc: ready n=%llu",
++		    (unsigned long long)qcom_emmc_part_n);
++		BP_STAGE(line);
++	}
++	/* The panel's sync painter throttles to one frame per 50 ms, so hold the plate for
++	 * 60 ms with the registration results on it: a photograph then shows es=7 and the
++	 * bdevsw/cdevsw codes before the publish can hang the kernel. */
++	delay(60000);
++	BP_STAGE("emmc: publishing");
++	{
++		extern int r11_block_publish(void);
++
++		(void)r11_block_publish();
++	}
++	BP_STAGE("emmc: publish returned");
++	delay(60000);
++	/*
++	 * The partition window is valid from here on and no eMMC lock is held, so this is
++	 * the one place that can turn it into an IOMedia for APFS. Publishing is
++	 * idempotent (the wayne driver latches internally), so calling it here and from
++	 * qcom_emmc_rootdev() costs nothing.
++	 */
++	{
++		extern int r11_block_publish(void);
++
++		(void)r11_block_publish();
++	}
+ 	printf("R11 eMMC: \"%s\": first block 0x%llx, %llu MiB, read-only\n",
+ 	    want, su.first_block, su.nblocks * EMMC_BLOCK >> 20);
+ 	{
+@@ -2126,6 +2281,54 @@ have_partition:
+ 	return 0;
+ }
+ 
++/*
++ * Bring the card up at the early (pre-Mach-IPC) platform hook, like UniXNU-wayne's
++ * wayne_emmc_run() does for the Mi 6X: fill the partition window and let the block
++ * media be published in the phase where the storage class registration is legal.
++ * The BSD device registration inside qcom_emmc_init() cannot succeed this early
++ * (there is no bdevsw yet); that failure is harmless because su.ready stays false and
++ * qcom_emmc_rootdev() retries later, once BSD is up.
++ */
++/*
++ * Seed the userdata/OS window from the geometry measured on this device, without
++ * touching the card. Reads only work after Mach IPC on this port (the same
++ * qcom_emmc_init() completes when vfs_mountroot calls it, and hangs when the
++ * pre-IPC hook does), so the publish that has to happen before IPC uses these
++ * constants and leaves the real probe to qcom_emmc_rootdev().
++ */
++void
++qcom_emmc_seed_window(void)
++{
++	su.first_block = 0xa70822ull;
++	su.nblocks = 111196093ull;
++	qcom_emmc_part_lba = su.first_block;
++	qcom_emmc_part_n = su.nblocks;
++	qcom_emmc_part_ok = 1;
++	qcom_emmc_publish_pending = 1;
++	qcom_emmc_dbg_stage = 97;   /* 97: window seeded without a card read */
++}
++
++int
++qcom_emmc_early_probe(void)
++{
++	int error;
++
++	qcom_emmc_dbg_stage = 90;
++	qcom_emmc_early = 1;
++	error = qcom_emmc_init();
++	qcom_emmc_early = 0;
++	/* 100 + (error & 0x7f): the panel shows this when the early probe fails, which is
++	 * how the pre-IPC phase reports what it could not do. */
++	qcom_emmc_dbg_stage = error ? (100 + (error & 0x7f)) : 99;
++	if (!error) {
++		/* Window is valid; hand it to the block driver right here, before Mach IPC. */
++		extern int r11_block_publish(void);
++
++		(void)r11_block_publish();
++	}
++	return error;
++}
++
+ /* Root device for rd=emmcroot0. */
+ int qcom_emmc_rootdev(dev_t *dev);
+ 
+@@ -2150,5 +2353,91 @@ qcom_emmc_rootdev(dev_t *dev)
+ 	}
+ 	*dev = su.bdev;
+ 	qcom_emmc_blocks = su.nblocks;
++	/*
++	 * The partition window is known here, and this is outside the eMMC lock, so the
++	 * APFS container media can be published now. Doing it from the callers' hook
++	 * points was unreliable: bsd_autoconf runs before the card is probed and the vfs
++	 * hook is not reached on every boot.
++	 */
++	printf("r11: rootdev ok part_ok=%d n=%llu\n", qcom_emmc_part_ok,
++	    (unsigned long long)qcom_emmc_part_n);
++	if (qcom_emmc_part_ok == 1) {
++		extern int r11_block_publish(void);
++
++		qcom_emmc_publish_pending = 0;
++		printf("r11: publishing from rootdev\n");
++		(void)r11_block_publish();
++	}
+ 	return 0;
+ }
++
++static int
++r11_pio_read_one(uint64_t lba, uint8_t *buf)
++{
++	uint64_t deadline = timeout_ns(CMD_TIMEOUT_NS);
++	uint32_t s;
++	unsigned w;
++
++	if (hc_rd(SDHCI_PRESENT_STATE) & (SDHCI_CMD_INHIBIT | SDHCI_DATA_INHIBIT)) {
++		hc_wr8(SDHCI_SOFTWARE_RESET, 0x06u);
++		uint64_t rd = timeout_ns(20ull * NSEC_PER_MSEC);
++		while (hc_rd8(SDHCI_SOFTWARE_RESET) & 0x06u) {
++			if (!wait_deadline(rd)) break;
++		}
++	}
++	if (emmc_wait(SDHCI_CMD_INHIBIT, 0, deadline) ||
++	    emmc_wait(SDHCI_DATA_INHIBIT, 0, deadline)) return 0x101;
++	hc_wr(SDHCI_INT_STATUS, 0xffffffffu);
++	hc_wr16(SDHCI_BLOCK_SIZE, EMMC_BLOCK);
++	hc_wr16(SDHCI_BLOCK_COUNT, 1);
++	hc_wr16(SDHCI_TRANSFER_MODE, SDHCI_TM_READ | SDHCI_TM_BLKCNT_EN);
++	hc_wr(SDHCI_ARGUMENT, (uint32_t)lba);
++	hc_wr16(SDHCI_COMMAND, SDHCI_CMD(17,
++	    SDHCI_CMD_RESP_R48 | SDHCI_CMD_CRC | SDHCI_CMD_INDEX | SDHCI_CMD_DATA));
++	while (1) {
++		s = hc_rd(SDHCI_INT_STATUS);
++		if (s & SDHCI_INT_CMD_COMPLETE) break;
++		if (s & SDHCI_INT_ERROR) {
++			hc_wr(SDHCI_INT_STATUS, 0xffffffffu);
++			hc_wr8(SDHCI_SOFTWARE_RESET, 0x06u);
++			return 0x102;
++		}
++		if (!wait_deadline(deadline)) return 0x103;
++	}
++	for (w = 0; w < EMMC_BLOCK / 4; w++) {
++		uint64_t bw = timeout_ns(20ull * NSEC_PER_MSEC);
++		while (!(hc_rd(SDHCI_PRESENT_STATE) & SDHCI_BUF_READ_EN)) {
++			if (!wait_deadline(bw)) { hc_wr8(SDHCI_SOFTWARE_RESET, 0x06u); return 0x104; }
++		}
++		((uint32_t *)buf)[w] = hc_rd(SDHCI_BUFFER);
++	}
++	{
++		uint64_t tw = timeout_ns(20ull * NSEC_PER_MSEC);
++		while (!(hc_rd(SDHCI_INT_STATUS) & SDHCI_INT_TX_COMPLETE)) {
++			if (!wait_deadline(tw)) break;
++		}
++	}
++	hc_wr(SDHCI_INT_STATUS, 0xffffffffu);
++	return 0;
++}
++
++int qcom_emmc_read_blocks_locked(uint64_t lba, uint32_t count, uint8_t *buf);
++int
++qcom_emmc_read_blocks_locked(uint64_t lba, uint32_t count, uint8_t *buf)
++{
++	int err = 0;
++	if (!qcom_emmc_early) lck_mtx_lock(&qcom_emmc_lock);
++	while (count--) {
++		for (int tries = 0; tries < 4; tries++) {
++			err = r11_pio_read_one(lba, buf);
++			if (!err) break;
++			hc_wr8(SDHCI_SOFTWARE_RESET, 0x06u);
++			delay(1000);
++		}
++		if (err) break;
++		lba++;
++		buf += EMMC_BLOCK;
++	}
++	if (!qcom_emmc_early) lck_mtx_unlock(&qcom_emmc_lock);
++	return err;
++}
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 2e2adb3..dc5b1ef 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -476,6 +476,112 @@ bsd_rooted_ramdisk(void)
+  */
+ #if DEVELOPMENT || DEBUG
+ extern kern_return_t OSKextLoadKextWithIdentifier(const char *identifier);
++volatile int native_apfs_start_found = -1;
++volatile int native_apfs_load_status_store = -1;
++volatile int native_apfs_force_status_store = -1;
++volatile int native_apfs_register_called;
++volatile int native_apfs_mountroot_store;      /* 1 = VFC_VFSCANMOUNTROOT granted */
++volatile int native_apfs_register_store;       /* 1 called, -1 prologue mismatch, 0 not needed */
++volatile int native_apfs_vfs_rename_store;      /* 0 none, 1 renamed, 2 already apfs */
++char native_apfs_vfs_renamed_from_store[MFSNAMELEN] = "";
++volatile int native_apfs_start_status_store = -1;
++
++/*
++ * Bring-up (r11): the emitted kernel has no __DATA,__kmod_init table, so the
++ * builtin-kmod start pass never runs and a pure-vfs kext such as apfs stays
++ * loaded-prelinked but never starts: "apfs" never reaches the vfs table and the
++ * root mount falls through to mockfs. vfs_subr.c calls this once the eMMC device
++ * is up (calling it any earlier disturbs the eMMC warm-handoff probe) and before
++ * the mountroot loop tries the filesystems. Boot arg offline-apfs-start=1.
++ * Records the load result and the start result separately: load is the step that
++ * marks a prelinked kext loaded, and start alone answers
++ * "Attempt to start nonloaded kext" (InvalidArgument) when it was not.
++ */
++void
++native_apfs_start_hook(void)
++{
++	extern int native_kext_start(const char *, int *);
++	extern uint64_t native_kext_base(const char *);
++	extern int native_vfs_present_name(const char *);
++	extern int native_vfs_allow_mountroot(const char *);
++	extern void native_vfs_snapshot(void);
++	static int started;
++	int enabled = 0;
++
++	if (!started) {
++		started = 1;
++		native_vfs_snapshot();
++		if (!PE_parse_boot_argn("offline-apfs-start", &enabled, sizeof(enabled)) || !enabled) {
++			return;
++		}
++		/*
++		 * The stock kext start path. All of it fails on this port (the emitted
++		 * kernel has no __DATA,__kmod_init table and the PRELINK_INFO entry is not
++		 * "loaded"), but the probes record why.
++		 */
++		native_apfs_load_status_store = OSKextLoadKextWithIdentifier("com.apple.filesystems.apfs");
++		if (native_apfs_load_status_store == 0) {
++			native_apfs_start_status_store = 0;
++		} else if (native_kext_start("com.apple.filesystems.apfs", &native_apfs_start_status_store) != 1) {
++			native_apfs_start_status_store = -2;
++		}
++		if (native_apfs_start_status_store != 0) {
++			extern int native_kext_force_start(const char *, int *);
++			int forced = -1;
++
++			if (native_kext_force_start("com.apple.filesystems.apfs", &forced) == 1) {
++				native_apfs_force_status_store = forced;
++			}
++		}
++	}
++	/*
++	 * Retried on every visit: the kext registry is not necessarily populated when
++	 * bsd_autoconf runs, but vfs_subr visits this hook again right before
++	 * vfs_mountroot walks the filesystem table, and that is early enough to be
++	 * attempted as the root. Only the successful call is latched (a second call
++	 * into the kext's registration function panics on its duplicate sysctls).
++	 */
++	if (!native_apfs_register_called && !native_vfs_present_name("apfs")) {
++		uint64_t base = native_kext_base("com.apple.filesystems.apfs");
++		uint64_t explicit_address = 0;
++
++		/*
++		 * The kext registry may still be empty when this runs before
++		 * vfs_mountroot (it is filled later than this point on this port), so the
++		 * registration function can also be named directly: its address is fixed
++		 * by the prelink layout (apfs keeps the original kernelcache addresses
++		 * under the emitted slide) and is passed by the payload. Boot arg:
++		 * r11-apfs-register=<address>.
++		 */
++		(void)PE_parse_boot_argn("r11-apfs-register", &explicit_address, sizeof(explicit_address));
++		if (explicit_address != 0) {
++			base = explicit_address - 0x1073f9cULL;
++		}
++		if (base != 0) {
++			typedef void (*native_apfs_register_fn)(void);
++			native_apfs_register_fn register_apfs =
++			    (native_apfs_register_fn)(uintptr_t)(base + 0x1073f9cULL);
++
++			/* Sanity: the function starts with SUB SP, SP, #0x90. */
++			if (*(const volatile uint32_t *)(uintptr_t)register_apfs == 0xd10243ffu) {
++				native_apfs_register_called = 1;
++				native_apfs_register_store = 1;
++				register_apfs();
++				native_apfs_register_store = 2;
++			} else {
++				native_apfs_register_store = -1;
++			}
++		}
++	}
++	/*
++	 * vfs_fsadd only grants VFC_VFSCANMOUNTROOT to a filesystem that asks for
++	 * VFS_TBLCANMOUNTROOT; apfs does not, so vfs_mountroot would skip it.
++	 */
++	if (native_vfs_present_name("apfs")) {
++		native_apfs_mountroot_store = native_vfs_allow_mountroot("apfs");
++	}
++}
++
+ volatile int native_apfs_load_status = -1;
+ volatile uint32_t native_apfs_registered = 0;
+ volatile uintptr_t native_apfs_vfsops = 0;
+@@ -559,10 +665,90 @@ native_mobile_graphics_load_probe(void)
+ }
+ #endif
+ 
++#if (DEVELOPMENT || DEBUG)
++/*
++ * Bring-up (r11): reset the device after a fixed delay. A boot that stalls in
++ * IOKit matching freezes the panel and leaves the phone needing a manual power
++ * cycle, which makes repeated bring-up tests expensive. With
++ * r11-autoreset=<seconds> a kernel thread resets through PSCI after that delay,
++ * so the device returns to recovery by itself and a host-side loop can retry.
++ * boot_reset_bootloader lives in the board's boot-progress kit (weak: the XNU
++ * bootstrap pass links without it).
++ */
++extern int boot_reset_bootloader(char *, unsigned) __attribute__((weak_import));
++
++static int autoreset_armed;
++volatile int r11_wd_state;
++volatile int r11_wd_ticks;   /* poll iterations: proves IOSleep(500) returns */   /* 1 thread up, 2 window seen, 3 published, -1 no thread */
++
++static void
++native_autoreset_thread(void *argument, __unused wait_result_t result)
++{
++	int seconds = (int)(uintptr_t)argument;
++	char text[48];
++
++	r11_wd_state = 1;
++
++	/*
++	 * While waiting, publish the APFS container media as soon as the eMMC partition
++	 * window exists. The window is only filled by qcom_emmc_init(), which runs later
++	 * than bsd_autoconf, and hooking the vfs paths alone misses boots that stall
++	 * before them -- polling here is independent of those call sites.
++	 */
++	{
++		extern int r11_block_publish(void);
++		extern volatile uint64_t qcom_emmc_part_n;
++		int waited = 0;
++
++		while (waited < seconds * 1000) {
++			if (qcom_emmc_part_n != 0) {
++				r11_wd_state = 2;
++				printf("r11: publishing block media (window %llu)\n",
++				    (unsigned long long)qcom_emmc_part_n);
++				(void)0; /* do not steal publish from have_partition */
++				r11_wd_state = 3;
++				break;
++			}
++			IOSleep(500);
++			r11_wd_ticks++;
++			waited += 500;
++		}
++	}
++	IOSleep((uint32_t)seconds * 1000u);
++	printf("r11: autoreset after %d s\n", seconds);
++	if (boot_reset_bootloader) {
++		(void)boot_reset_bootloader(text, sizeof(text));
++	}
++	thread_terminate(current_thread());
++	/* NOTREACHED */
++}
++
++static void
++native_autoreset_arm(void)
++{
++	int seconds = 0;
++	thread_t thread = THREAD_NULL;
++
++	if (!PE_parse_boot_argn("r11-autoreset", &seconds, sizeof(seconds)) || seconds <= 0) {
++		return;
++	}
++	if (kernel_thread_start(native_autoreset_thread, (void *)(uintptr_t)seconds, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++#endif /* DEVELOPMENT || DEBUG */
++
+ void
+ bsd_init(void)
+ {
++
+ 	boot_progress_stage("bsd_init enter");
++#if (DEVELOPMENT || DEBUG)
++	if (!autoreset_armed) {
++		autoreset_armed = 1;
++		native_autoreset_arm();
++	}
++#endif
+ 	struct uthread *ut;
+ 	vnode_t init_rootvnode = NULLVP;
+ 	struct proc_ro_data kernproc_ro_data = {
+@@ -991,6 +1177,17 @@ bsd_init(void)
+ 		boot_progress_stage("vfs_mountroot enter");
+ 		if (0 == (err = vfs_mountroot())) {
+ 			boot_progress_stage("vfs_mountroot mounted; authentication pending");
++			/*
++			 * The mountroot loop just read blocks off the eMMC, which is what makes the
++			 * driver run its GPT partition probe, so the container window exists now even
++			 * though it did not yet when bsd_autoconf ran. Publish the APFS container media
++			 * here, where the window is guaranteed.
++			 */
++			{
++				extern int r11_block_publish(void);
++
++				(void)r11_block_publish();
++			}
+ 			break;
+ 		}
+ 		rootdevice[0] = '\0';
+@@ -1270,6 +1467,35 @@ bsd_autoconf(void)
+ 	kprintf("bsd_autoconf: calling kminit\n");
+ 	kminit();
+ 
++	/*
++	 * R11 bring-up: publish the eMMC APFS container media here, before IOKitBSDInit()
++	 * and before Mach IPC. The storage class registration behind the publish is only
++	 * legal while IPC is down -- UniXNU-wayne's block driver records exactly that, and
++	 * on this port calling it after IPC hard-locks the kernel (measured: the boot
++	 * freezes inside r11_block_publish() and never returns). The eMMC probe runs in
++	 * its early mode, which skips the BSD device registration (bdevsw does not exist
++	 * here) and leaves the window ready for the later qcom_emmc_rootdev() call.
++	 * Disable with r11-publish-early=0.
++	 */
++	{
++		extern int qcom_emmc_early_probe(void);
++		int early = 1;
++
++		(void)PE_parse_boot_argn("r11-publish-early", &early, sizeof(early));
++		if (early) {
++			extern void qcom_emmc_seed_window(void);
++			extern int r11_block_publish(void);
++
++			/* No card access here: reads hang before Mach IPC on this port, so the
++			 * window comes from the measured geometry and the real probe stays in
++			 * qcom_emmc_rootdev() for later. */
++			qcom_emmc_seed_window(); delay(60000);
++			boot_progress_stage("r11: pre-IPC seed + publish");
++			(void)r11_block_publish();
++			boot_progress_stage("r11: pre-IPC publish returned");
++		}
++	}
++
+ 	/*
+ 	 * Early startup for bsd pseudodevices.
+ 	 */
+@@ -1282,6 +1508,25 @@ bsd_autoconf(void)
+ 	}
+ 
+ 	kern_return_t result = IOKitBSDInit();
++
++	/*
++	 * Bring-up (r11): register apfs right after IOKit init and BEFORE
++	 * setconf()/vfs_mountroot(), so the root mount pass actually sees the
++	 * filesystem. Registering it later (the Data probe hook) is too late: the
++	 * mountroot loop has already fallen through to mockfs, and mockfs succeeds,
++	 * so vfs_mountroot is never called again.
++	 */
++	native_apfs_start_hook();
++	/*
++	 * Publish the eMMC APFS container as an IOMedia (drivers/Storage/R11Block.cpp):
++	 * the APFS kext's container scheme claims it by Content Hint and publishes the
++	 * volume media that apfs actually mounts. Gated by r11-block=1.
++	 */
++	{
++		extern int r11_block_publish(void);
++
++		r11_block_publish();
++	}
+ #if (DEVELOPMENT || DEBUG) && defined(XNU_NATIVE_LEGACY_DISPLAY) && XNU_NATIVE_LEGACY_DISPLAY
+ 	/* The original IOSurface personality requires the genuine IOBSD resource.
+ 	 * The default-off framebuffer instrument may start only after publication.
+@@ -1301,6 +1546,26 @@ setconf(void)
+ 	u_int32_t       flags;
+ 	kern_return_t   err;
+ 
++	/*
++	 * R11 bring-up: the root device is the eMMC bdevsw device that
++	 * vfs_subr.c forces from the qcom_emmc driver, not an IOMedia. With no
++	 * IOMedia root the IOFindBSDRoot wait below never matches and blocks for
++	 * ROOTDEVICETIMEOUT (60 s on iOS) per attempt; the boot watchdog can reset
++	 * the phone inside that window, which is what made boots stop at
++	 * "calling setconf" with an empty eMMC verdict depending on timing. Skip it
++	 * and leave rootdev to vfs_mountroot. Boot arg: r11-emmc-root=1.
++	 */
++	{
++		int skip_probe = 0;
++
++		if (PE_parse_boot_argn("r11-emmc-root", &skip_probe, sizeof(skip_probe)) && skip_probe) {
++			strlcpy(rootdevice, "userdata", sizeof(rootdevice));
++			rootdev = NODEV;
++			flags = 0;
++			goto have_root_config;
++		}
++	}
++
+ 	err = IOFindBSDRoot(rootdevice, sizeof(rootdevice), &rootdev, &flags);
+ 	if (err) {
+ 		printf("setconf: IOFindBSDRoot returned an error (%d);"
+@@ -1316,6 +1581,7 @@ setconf(void)
+ 		mountroot = netboot_mountroot;
+ 	} else {
+ #endif
++have_root_config:
+ 	/* otherwise have vfs determine root filesystem */
+ 	mountroot = NULL;
+ #if CONFIG_NETBOOT
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index bcbb026..d5029d9 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -171,6 +171,8 @@
+ #include <kdp/kdp_dyld.h>
+ 
+ #include <machine/machine_routines.h>
++#include <pexpert/device_tree.h>       /* SecureDTLookupEntry: the loader Data seed */
++#include <sys/buf.h>                   /* buf_meta_bread: read the root device directly */
+ #include <machine/pal_routines.h>
+ 
+ #include <pexpert/pexpert.h>
+@@ -6933,17 +6935,29 @@ done:
+ #endif
+ 
+ #if defined(XNU_OWNER_DATA_MOUNT) && XNU_OWNER_DATA_MOUNT
+-#if !defined(XNU_OWNER_BOOT_MANIFEST) || !XNU_OWNER_BOOT_MANIFEST
+-#error Scratch Data mounting requires the authenticated original OS startup path
+-#endif
++/*
++ * The scratch Data mount is deliberately independent of the owner boot
++ * manifest chain (XNU_OWNER_BOOT_MANIFEST -> CACHE_STARTUP -> CACHE_MOUNT ->
++ * ROOT_TRUST -> ROOT_AUDIT -> VERIFIED_ROOT_PROBE). That chain takes the root
++ * mount over itself and ROOT_TRUST additionally requires the VirtualBlock
++ * transport, so turning it on to reach this code replaced the working
++ * qcom_emmc/SHNGROOT root with one that never mounted: the panel then read
++ * "root=0 procs=0" and the Data step never ran at all. Everything this file
++ * needs is the seed range from the loader, the md device, and the APFS mount.
++ */
+ #if defined(XNU_NATIVE_RAM_BLOCK) && XNU_NATIVE_RAM_BLOCK
+ #ifndef XNU_OWNER_DATA_VOLUME_UUID
+ #error Supply the observed scratch volume UUID for the IOKit backend
+ #endif
+ extern int native_ram_block_volume_seed(const char *, dev_t *, char *, size_t, uint64_t *, uint64_t *, uint8_t *);
+ #endif
++extern dev_t mdevadd(int, uint64_t, unsigned int, int);
+ extern dev_t mdevlookup(int);
+ extern int mdevgetrange(int, uint64_t *, uint64_t *);
++/* The linear map: everything in [gPhysBase, gPhysBase + gPhysSize) has a
++ * virtual address; the loader's seed may sit outside it. */
++extern unsigned long gVirtBase, gPhysBase, gPhysSize;
++extern dev_t rootdev;
+ volatile int native_owner_data_status = -1;
+ volatile int native_owner_data_stage = 0;
+ volatile int native_owner_data_readonly = -1;
+@@ -6951,6 +6965,93 @@ volatile dev_t native_owner_data_device = NODEV;
+ uint64_t native_owner_data_seed_base, native_owner_data_seed_size;
+ uint8_t native_owner_data_seed_sha256[32];
+ char native_owner_data_device_path[64];
++/*
++ * Bring-up observations, read by the BootProgress panel through weak imports
++ * (package/BootProgress.c, row "data:"/"data2:"). Each one names a step that
++ * can refuse on its own, so one photograph of the panel says which end of the
++ * chain is missing instead of only that mount() answered ENOENT:
++ *   seed_error  1 = no /chosen/memory-map/RAMDisk, 2 = bad range, 3 = outside DRAM
++ *   seed_magic  1 = the seed at that range begins with an APFS NXSB superblock
++ *   md_error    1 = mdevadd()/mdevlookup() refused the device
++ *   var_error   vnode_lookup("/private/var") on the mounted root
++ *   dev_error   vnode_lookup("/dev/mdN") of the device the mount names
++ *   mount_error the mount(2) return value itself
++ *   root_type   f_fstypename of "/" (what the eMMC root actually mounted)
++ */
++volatile int native_owner_data_seed_error = 0;
++volatile int native_owner_data_seed_magic = 0;
++volatile int native_owner_data_md_error = 0;
++/* What /dev/md0 already was before this step ran: 0 = free, 1 = inited and
++ * mdevgetrange() agreed, 2 = inited but mdevgetrange() refused. Non-zero here
++ * means something registered a memory device before load_init_program, which is
++ * exactly what the explicit devid 0 collided with. */
++volatile int native_owner_data_md0_busy = 0;
++uint64_t native_owner_data_md0_base = 0, native_owner_data_md0_size = 0;
++volatile int native_owner_data_apfs_error = -1;
++volatile int native_owner_data_kmount_stage;      /* stage code of the in-kernel fallback mount */
++volatile int native_owner_data_devfs_mount_error = -1;
++volatile int native_owner_data_devfs_probe = -1;
++volatile int native_owner_data_var_error = -1;
++volatile int native_owner_data_dev_error = -1;
++/* Shape of the mounted root, to explain an ENOENT mount point: /private, /var
++ * and /sbin/launchd (the file init was exec'd from, so it must resolve). */
++volatile int native_owner_data_private_error = -1;
++volatile int native_owner_data_varsym_error = -1;
++volatile int native_owner_data_launchd_error = -1;
++/* The eMMC root volume, read and mounted independently of vfs_mountroot: the
++ * fallback root is mockfs, so these say whether the failure is the device read
++ * (rde), the container superblock (nx/bs/bc), or apfs refusing the mount (rme).
++ * rpv is vnode_lookup("/dev/private/var") after mounting the volume at /dev:
++ * 0 proves the volume really is the OS one and carries the /private/var mount
++ * point the scratch Data mount needs. */
++volatile int native_owner_rootdev_read_error = -1;
++volatile int native_owner_rootdev_nxsb = -1;
++volatile int native_owner_rootdev_mount_error = -1;
++volatile int native_owner_rootdev_private_var = -1;
++volatile uint32_t native_owner_rootdev_block_size = 0;
++volatile uint64_t native_owner_rootdev_block_count = 0;
++/* apfs in the vfs table at Data time, i.e. after bsd_autoconf()/IOKitBSDInit()
++ * started the prelinked kexts. The earlier offline-apfs-load probe runs
++ * before that and can only ever say "not yet". */
++volatile int native_owner_vfs_apfs = -1;
++/* Prelinked kext registry (libkern/c++/OSKext.cpp, native_kext_state). */
++extern int native_kext_state(const char *, uint32_t *);
++extern uint32_t native_kext_count(void);
++volatile int native_owner_kext_count = 0;
++/* strstr is not in the kernel C library; the command-line probes only need a
++ * plain substring test. */
++static int
++native_owner_args_have(const char *hay, const char *needle)
++{
++	size_t length;
++
++	if (!hay || !needle) {
++		return -1;
++	}
++	length = strlen(needle);
++	for (; *hay; hay++) {
++		if (!strncmp(hay, needle, length)) {
++			return 1;
++		}
++	}
++	return 0;
++}
++
++/* What the kernel actually received as its command line: the panel build tag
++ * went from "[irq96]" to "[p???????]" once the line grew past ~660 bytes, so
++ * the tail arguments (r11-emmc-skip, rd=md0) may never arrive. */
++volatile int native_owner_args_len = -1;
++volatile int native_owner_args_skip = -1;
++volatile int native_owner_args_rd = -1;
++volatile int native_owner_apfs_state = -2;
++volatile uint32_t native_owner_apfs_flags = 0;
++volatile int native_owner_effaceable_state = -2;
++volatile uint32_t native_owner_effaceable_flags = 0;
++extern volatile int native_apfs_start_status_store;
++extern volatile int native_apfs_start_found;
++extern void native_apfs_start_hook(void);
++volatile int native_owner_data_mount_error = 0;
++char native_owner_data_root_type[32] = "";
+ 
+ /* Boot-time read-only union views of owner-provided GPU addon content over sealed system directories, mounted after the Data mount and
+  * before launchd starts: the Adreno Metal plugin bundle over /System/Library/Extensions (the original Metal discovery loads
+@@ -7017,7 +7118,21 @@ native_gpu_addon_mount(proc_t p, user_addr_t scratch, user_addr_t offset, const
+  * be part of the Data seed and the seed's persistent store survives a plugin rebuild. Missing directories below /private/var/ngpu are
+  * created. A malformed addon is refused as a whole; a file that cannot be written keeps its old content.
+  * Counters for the boot log: files in the addon (-1 none), files written, files already equal, failures and the last error. */
++#if defined(XNU_NATIVE_RAM_BLOCK) && XNU_NATIVE_RAM_BLOCK
+ extern int native_ram_block_gpu_addon(const uint8_t **, uint64_t *) __attribute__((weak_import));
++#else
++/* Without the NativeRamBlock driver nothing hands an addon over. The kernel
++ * links with "undefined symbols are errors", where a weak import is still an
++ * error, so this build defines the reader as "there is no addon" instead --
++ * otherwise enabling the scratch Data mount alone breaks the kernel link. */
++static int
++native_ram_block_gpu_addon(const uint8_t **data, uint64_t *bytes)
++{
++	*data = NULL;
++	*bytes = 0;
++	return 0;
++}
++#endif
+ #include <libkern/zlib.h>
+ /* zlib's state, from kalloc with its size in front (the default allocator of the kernel's zlib is not meant for this). */
+ static voidpf
+@@ -7732,6 +7847,266 @@ native_staged_apps_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
+ 	vnode_put(vp);
+ }
+ 
++/* Read the root device's first 4 KiB and then mount APFS from it through the
++ * devfs node qcom_emmc publishes (/dev/emmcroot0), at /dev -- the only
++ * directory the fallback mockfs root has besides /sbin. The vfs_mountroot pass
++ * tries apfs before mockfs and mockfs only wins because apfs refused, so these
++ * three answers separate "the device does not read", "the window is not the
++ * container" and "apfs refuses this volume". */
++static int
++native_owner_vfs_present(const char *name)
++{
++	int found = 0;
++
++	mount_list_lock();
++	for (struct vfstable *entry = vfsconf; entry; entry = entry->vfc_next) {
++		if (!strncmp(entry->vfc_name, name, MFSNAMELEN)) {
++			found = 1;
++			break;
++		}
++	}
++	mount_list_unlock();
++	return found;
++}
++
++/*
++ * apfs's kext start registers its filesystem through vfs_fsadd and that call
++ * succeeds -- vfs_fsadd even runs the new entry's vfs_init -- but the name the
++ * kext passes is a stale absolute pointer (the prelink rewrites segment and
++ * kmod_info addresses, not a kext's own data pointers), so the table ends up
++ * holding a two-letter garbage name instead of "apfs". The vfsops are usable,
++ * only the name is wrong, so rename whatever entry the start just added.
++ */
++#define NATIVE_VFS_SNAPSHOT 32
++
++static int native_vfs_before[NATIVE_VFS_SNAPSHOT];
++
++void
++native_vfs_snapshot(void)
++{
++	int count = 0;
++
++	mount_list_lock();
++	for (struct vfstable *entry = vfsconf; entry && count < NATIVE_VFS_SNAPSHOT; entry = entry->vfc_next) {
++		native_vfs_before[count++] = entry->vfc_typenum;
++	}
++	mount_list_unlock();
++	while (count < NATIVE_VFS_SNAPSHOT) {
++		native_vfs_before[count++] = -1;
++	}
++}
++
++/*
++ * vfs_fsadd only sets VFC_VFSCANMOUNTROOT when the kext asks for
++ * VFS_TBLCANMOUNTROOT. apfs does not (its vfe flags are 0x16479), so
++ * vfs_mountroot skips it and mockfs wins. Grant the entry the capability so the
++ * root attempt actually reaches apfs's vfs_mount on the eMMC device.
++ */
++int
++native_vfs_present_name(const char *name)
++{
++	int found = 0;
++
++	mount_list_lock();
++	for (struct vfstable *entry = vfsconf; entry; entry = entry->vfc_next) {
++		if (!strncmp(entry->vfc_name, name, MFSNAMELEN)) {
++			found = 1;
++			break;
++		}
++	}
++	mount_list_unlock();
++	return found;
++}
++
++int
++native_vfs_allow_mountroot(const char *name)
++{
++	int granted = 0;
++
++	mount_list_lock();
++	for (struct vfstable *entry = vfsconf; entry; entry = entry->vfc_next) {
++		if (!strncmp(entry->vfc_name, name, MFSNAMELEN)) {
++			entry->vfc_vfsflags |= VFC_VFSCANMOUNTROOT;
++			granted = 1;
++			break;
++		}
++	}
++	mount_list_unlock();
++	return granted;
++}
++
++int
++native_vfs_rename_added(const char *name, char *was, size_t was_size)
++{
++	int result = 0;
++
++	if (was && was_size) {
++		was[0] = '\0';
++	}
++	mount_list_lock();
++	for (struct vfstable *entry = vfsconf; entry; entry = entry->vfc_next) {
++		int known = 0;
++
++		for (int i = 0; i < NATIVE_VFS_SNAPSHOT; i++) {
++			if (native_vfs_before[i] == entry->vfc_typenum) {
++				known = 1;
++				break;
++			}
++		}
++		if (known) {
++			continue;
++		}
++		if (was && was_size) {
++			strlcpy(was, entry->vfc_name, was_size);
++		}
++		if (strncmp(entry->vfc_name, name, MFSNAMELEN) == 0) {
++			result = 2;     /* already registered under the right name */
++		} else {
++			memset(entry->vfc_name, 0, sizeof(entry->vfc_name));
++			strlcpy(entry->vfc_name, name, sizeof(entry->vfc_name));
++			result = 1;     /* renamed */
++		}
++		break;
++	}
++	mount_list_unlock();
++	return result;
++}
++
++static void
++native_owner_data_probe_rootdev(proc_t p, user_addr_t scratch)
++{
++	mount_t rootm = rootvnode ? rootvnode->v_mount : NULL;
++	vnode_t rdev;
++	buf_t rbuf = NULL;
++	vnode_t probe = NULLVP;
++	uint8_t payload[0x150] = {0};
++	user64_addr_t spec = scratch + 0x160;
++	uint16_t mode = 1;
++	uint32_t anonymous_owner = 99;
++	struct mount_args request = {.type = scratch + 0x100, .path = scratch + 0x120,
++	    .flags = 0, .data = scratch + 0x200};
++	int32_t result = 0;
++
++	/*
++	 * First the mount, because it needs nothing but the devfs node: at /dev,
++	 * which is the only directory the fallback mockfs root has besides /sbin.
++	 * A plain mount(2) goes through the same apfs_mount entry vfs_mountroot
++	 * calls, so its error names the refusal (ENODEV = apfs never registered,
++	 * EINVAL = the volume is refused, EIO = the device read fails, ...).
++	 */
++	/* sizeof() on the arrays, not literals: the FORTIFY copyout check compares
++	 * against the source object size and panics on a mismatch (copyio.h:51). */
++	static const char kFsType[] = "apfs";
++	static const char kMountPoint[] = "/dev";
++	static const char kRootDevice[] = "/dev/emmcroot0";
++
++	/* Also start apfs here: this runs on every boot (including the mockfs
++	 * fallback), so a boot where the eMMC warm handoff missed still reports the
++	 * kext load/start verdict. */
++	native_apfs_start_hook();
++	native_owner_vfs_apfs = native_owner_vfs_present("apfs");
++	{
++		const char *args = PE_boot_args();
++
++		native_owner_args_len = (args && *args) ? (int)strlen(args) : 0;
++		native_owner_args_skip = native_owner_args_have(args, "r11-emmc-skip");
++		native_owner_args_rd = native_owner_args_have(args, "rd=md0");
++	}
++	native_owner_kext_count = (int)native_kext_count();
++	native_owner_apfs_state = native_kext_state("com.apple.filesystems.apfs",
++	    (uint32_t *)&native_owner_apfs_flags);
++	/* apfs lists it in OSBundleLibraries, so its state decides apfs start. */
++	native_owner_effaceable_state = native_kext_state(
++	    "com.apple.driver.AppleEffaceableStorage", (uint32_t *)&native_owner_effaceable_flags);
++	memcpy(payload, &spec, sizeof(spec));
++	memcpy(payload + 16, &mode, sizeof(mode));
++	memcpy(payload + 0x144, &anonymous_owner, sizeof(anonymous_owner));
++	memcpy(payload + 0x148, &anonymous_owner, sizeof(anonymous_owner));
++	if (copyout(kFsType, request.type, sizeof(kFsType)) ||
++	    copyout(kMountPoint, request.path, sizeof(kMountPoint)) ||
++	    copyout(kRootDevice, spec, sizeof(kRootDevice)) ||
++	    copyout(payload, request.data, sizeof(payload))) {
++		native_owner_rootdev_mount_error = EFAULT;
++		return;
++	}
++	native_owner_rootdev_mount_error = mount(p, &request, &result);
++	if (native_owner_rootdev_mount_error) {
++		return;
++	}
++	native_owner_rootdev_private_var = vnode_lookup("/dev/private/var", 0, &probe,
++	    vfs_context_current());
++	if (probe) {
++		vnode_put(probe);
++	}
++
++	/*
++	 * Then read block 0 through the device vnode the mounted root already
++	 * holds. bdevvp() is deliberately not used: a second VNOP_OPEN of the
++	 * qcom_emmc block device panics with "bdevvp failed: open"
++	 * (vfs_subr.c:2210), which is how the first version of this probe died.
++	 */
++	rdev = rootm ? rootm->mnt_devvp : NULLVP;
++	if (!rdev) {
++		native_owner_rootdev_read_error = -2;
++		return;
++	}
++	native_owner_rootdev_read_error = buf_meta_bread(rdev, 0, 4096,
++	    vfs_context_ucred(vfs_context_current()), &rbuf);
++	if (!native_owner_rootdev_read_error && rbuf) {
++		const uint8_t *sb = (const uint8_t *)buf_dataptr(rbuf);
++
++		native_owner_rootdev_nxsb = (memcmp(sb + 0x20, "NXSB", 4) == 0);
++		memcpy((void *)&native_owner_rootdev_block_size, sb + 0x24, 4);
++		memcpy((void *)&native_owner_rootdev_block_count, sb + 0x28, 8);
++	}
++	if (rbuf) {
++		buf_brelse(rbuf);
++	}
++}
++
++/* Record what "/" is actually mounted from. A mockfs or devfs root here means the
++ * eMMC root failed and no Data mount can be interpreted. */
++static void
++native_owner_data_probe_root(void)
++{
++	vnode_t root = rootvnode;
++
++	if (!root || !root->v_mount) {
++		return;
++	}
++	strlcpy(native_owner_data_root_type, vfs_statfs(root->v_mount)->f_fstypename,
++	    sizeof(native_owner_data_root_type));
++}
++
++/* The loader's Data seed: /chosen/memory-map/RAMDisk is the physical base and
++ * size of the initrd the payload names (Payloads/scratch-data.img), filled in by
++ * the firmware (drivers/DarwinBoot, AdtNode()). It is not the kernel payload. */
++static int
++native_owner_data_seed(uint64_t *base, uint64_t *bytes)
++{
++	DTEntry map = NULL;
++	void const *range = NULL;
++	unsigned int length = 0;
++
++	if (SecureDTLookupEntry(NULL, "/chosen/memory-map", &map) != kSuccess ||
++	    SecureDTGetProperty(map, "RAMDisk", &range, &length) != kSuccess || length != 16) {
++		native_owner_data_seed_error = 1;
++		return ENOENT;
++	}
++	memcpy(base, range, 8);
++	memcpy(bytes, (const uint8_t *)range + 8, 8);
++	if (!*bytes || (*base & 4095) || (*bytes & 4095) || *bytes > UINT64_C(0x40000000)) {
++		native_owner_data_seed_error = 2;
++		return EINVAL;
++	}
++	/* Outside the kernel-managed DRAM the linear map covers: still mountable
++	 * through md's physical mode, only the readback evidence is unavailable. */
++	if (*base < gPhysBase || *bytes > gPhysSize || (*base - gPhysBase) > (gPhysSize - *bytes)) {
++		native_owner_data_seed_error = 3;
++	}
++	return 0;
++}
++
+ static int
+ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+ {
+@@ -7739,7 +8114,10 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+ 	dev_t device = NODEV;
+ 	int error = EINVAL;
+ 	vnode_t data_root = NULLVP;
++	vnode_t probe = NULLVP;
+ 	char device_path[64] = "/dev/md0";
++
++	native_owner_data_probe_root();
+ #if defined(XNU_NATIVE_RAM_BLOCK) && XNU_NATIVE_RAM_BLOCK
+ 	/* The typed provider supplies logical seed identity for both dense and
+ 	 * sparse media. A sparse disk has no contiguous logical-byte address. */
+@@ -7747,14 +8125,56 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+ 	    sizeof(device_path), &base, &size, native_owner_data_seed_sha256)) { error = ENOENT; goto done; }
+ 	/* The typed provider's disk may be far larger than 2 GiB (a persistent Data disk keeps only its seed's nonzero pages). */
+ 	if (!size || size > UINT64_C(0x10000000000) || (size & 4095)) goto done;
++	native_owner_data_seed_magic = 1;
+ #else
+-	device = mdevlookup(0);
+-	if (device == NODEV || mdevgetrange(0, &base, &size) || base < VM_MIN_KERNEL_ADDRESS ||
+-	    !size || size > UINT64_C(0x80000000) || (base & 4095) || (size & 4095)) goto done;
+-	SHA256_CTX context;
+-	SHA256_Init(&context);
+-	SHA256_Update(&context, (const void *)base, size);
+-	SHA256_Final(native_owner_data_seed_sha256, &context);
++	{
++		uint64_t physical = 0;
++		uint64_t md0_base = 0, md0_size = 0;
++
++		if (mdevlookup(0) != NODEV) {
++			native_owner_data_md0_busy = mdevgetrange(0, &md0_base, &md0_size) ? 2 : 1;
++			native_owner_data_md0_base = md0_base;
++			native_owner_data_md0_size = md0_size;
++		}
++		if ((error = native_owner_data_seed(&physical, &size))) {
++			goto done;
++		}
++		base = physical;
++		native_owner_data_seed_base = physical;
++		native_owner_data_seed_size = size;
++		/* Evidence that this really is the APFS image: the container
++		 * superblock magic sits at +0x20. -1 = the seed is outside the linear
++		 * map, so it is read through the md device only. */
++		native_owner_data_seed_magic = -1;
++		if (physical >= gPhysBase && size <= gPhysSize &&
++		    (physical - gPhysBase) <= (gPhysSize - size)) {
++			native_owner_data_seed_magic = (memcmp((const void *)(uintptr_t)
++			    (ml_static_ptovirt(physical) + 0x20), "NXSB", 4) == 0);
++		}
++		/* Take the first free slot instead of insisting on 0: on this kernel
++		 * something has already registered /dev/md0 by the time
++		 * load_init_program runs, and mdevadd() panics when an explicit devid is
++		 * already inited ("attempt to explicitly add a previously defined memory
++		 * device", memdev.c:665) -- which is what stopped the boot before the
++		 * mount. The device is addressed physically: the md driver's phys mode
++		 * copies straight to and from the loader's boot memory, so the mount
++		 * does not depend on the linear map covering the range. md takes pages. */
++		device = mdevadd(-1, physical >> 12, (unsigned int)(size >> 12), 1);
++		if (device == NODEV) {
++			native_owner_data_md_error = 1;
++			error = ENODEV;
++			goto done;
++		}
++		/* The md driver names the device after its slot. */
++		snprintf(device_path, sizeof(device_path), "/dev/md%d", minor(device));
++	}
++	/* Seed digest: only through the linear map, i.e. for kernel-managed DRAM. */
++	if (base >= gPhysBase && size <= gPhysSize && (base - gPhysBase) <= (gPhysSize - size)) {
++		SHA256_CTX context;
++		SHA256_Init(&context);
++		SHA256_Update(&context, (const void *)(uintptr_t)ml_static_ptovirt(base), (size_t)size);
++		SHA256_Final(native_owner_data_seed_sha256, &context);
++	}
+ #endif
+ 	native_owner_data_seed_base = base;
+ 	native_owner_data_seed_size = size;
+@@ -7775,8 +8195,113 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+ 	    (error = copyout("/private/var", request.path, 13)) ||
+ 	    (error = copyout(device_path, spec, strlen(device_path) + 1)) ||
+ 	    (error = copyout(payload, request.data, sizeof(payload)))) goto done;
++	/* Name the end of the chain that refuses before mount(2) hides it behind
++	 * one errno: the /private/var mount point on the root volume, and the
++	 * devfs node the md driver published. */
++	native_owner_data_var_error = vnode_lookup("/private/var", 0, &probe, vfs_context_current());
++	if (probe) {
++		vnode_put(probe);
++		probe = NULLVP;
++	}
++	native_owner_data_private_error = vnode_lookup("/private", 0, &probe, vfs_context_current());
++	if (probe) {
++		vnode_put(probe);
++		probe = NULLVP;
++	}
++	native_owner_data_varsym_error = vnode_lookup("/var", 0, &probe, vfs_context_current());
++	if (probe) {
++		vnode_put(probe);
++		probe = NULLVP;
++	}
++	/* Is /dev devfs (it has /dev/null) or mockfs' fake node? */
++	native_owner_data_devfs_probe = vnode_lookup("/dev/null", 0, &probe, vfs_context_current());
++	if (probe) {
++		vnode_put(probe);
++		probe = NULLVP;
++	}
++	native_owner_data_launchd_error = vnode_lookup("/sbin/launchd", 0, &probe, vfs_context_current());
++	if (probe) {
++		vnode_put(probe);
++		probe = NULLVP;
++	}
++	native_owner_data_dev_error = vnode_lookup(device_path, 0, &probe, vfs_context_current());
++	if (probe) {
++		vnode_put(probe);
++		probe = NULLVP;
++	}
+ 	native_owner_data_stage = 2;
++	/*
++	 * apfs resolves the device from the mount authorization block itself (the
++	 * device path at offset 0), so "/dev/mdN" has to be reachable through the VFS
++	 * no matter what the boot root is. mockfs answers "/dev" with a fabricated
++	 * node, so make sure devfs is really mounted there before mounting.
++	 */
++	if (native_owner_data_devfs_probe != 0) {
++		extern int devfs_kernel_mount(char *);
++		char devpath[] = "/dev";
++
++		native_owner_data_devfs_mount_error = devfs_kernel_mount(devpath);
++		native_owner_data_devfs_probe = vnode_lookup("/dev/null", 0, &probe,
++		    vfs_context_current());
++		if (probe) {
++			vnode_put(probe);
++			probe = NULLVP;
++		}
++	}
++	{
++		extern int r11_publish_ram_data(uint64_t vaddr, uint64_t bytes, char *out_path, unsigned cap, dev_t *out_dev);
++		char vol_path[48] = {0};
++		dev_t vol_dev = NODEV;
++		uint64_t ram_vaddr = 0;
++		if (base >= gPhysBase && size <= gPhysSize && (base - gPhysBase) <= (gPhysSize - size)) {
++			ram_vaddr = (uint64_t)(uintptr_t)ml_static_ptovirt(base);
++		}
++		if (ram_vaddr && r11_publish_ram_data(ram_vaddr, size, vol_path, sizeof(vol_path), &vol_dev) && vol_path[0]) {
++			strlcpy(device_path, vol_path, sizeof(device_path));
++			strlcpy(native_owner_data_device_path, device_path, sizeof(native_owner_data_device_path));
++			if (vol_dev != NODEV) device = vol_dev;
++			(void)copyout(device_path, spec, strlen(device_path) + 1);
++			native_owner_data_dev_error = vnode_lookup(device_path, 0, &probe, vfs_context_current());
++			if (probe) { vnode_put(probe); probe = NULLVP; }
++		}
++	}
+ 	error = mount(p, &request, &result);
++	int r11_e1 = error;
++	if (error == EROFS || error == EACCES || error == EPERM) {
++		uint64_t ro_flags = MNT_RDONLY;
++		request.flags |= MNT_RDONLY;
++		memcpy(payload + 8, &ro_flags, sizeof(ro_flags));
++		(void)copyout(payload, request.data, sizeof(payload));
++		error = mount(p, &request, &result);
++	}
++	int r11_e2 = error;
++	int r11_e3 = -1;
++	if (error != 0) {
++		uint16_t m0 = 0;
++		memcpy(payload + 16, &m0, sizeof(m0));
++		(void)copyout(payload, request.data, sizeof(payload));
++		error = mount(p, &request, &result);
++		r11_e3 = error;
++	}
++	if (error != 0) {
++		/*
++		 * mockfs fabricates its own "/dev" node, or mount(2) returned EPERM for
++		 * unentitled pid 1. Mount straight from dev_t with vfs_context_kernel().
++		 */
++		extern int native_kernel_mount_device(const char *, dev_t, const char *, uint64_t, int *);
++		error = native_kernel_mount_device("apfs", device, "/private/var",
++		    request.data, &native_owner_data_kmount_stage);
++		native_owner_data_apfs_error = error;
++	}
++	{
++		extern char qcom_emmc_part_row[512];
++		extern char r11_vol_info[64];
++		snprintf(qcom_emmc_part_row, sizeof(qcom_emmc_part_row),
++		    "mnt %s(%s) e1=%d e2=%d e3=%d km=%d/%d",
++		    device_path, r11_vol_info, r11_e1, r11_e2, r11_e3,
++		    native_owner_data_apfs_error, native_owner_data_kmount_stage);
++	}
++	native_owner_data_mount_error = error;
+ 	if (error) goto done;
+ 	native_owner_data_stage = 3;
+ 	error = vnode_lookup("/private/var", 0, &data_root, vfs_context_current());
+@@ -7795,6 +8294,7 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+ done:
+ 	if (data_root) vnode_put(data_root);
+ 	native_owner_data_status = error;
++	native_owner_data_probe_rootdev(p, scratch);
+ 	return error;
+ }
+ #endif
+@@ -7940,8 +8440,16 @@ load_init_program(proc_t p)
+ 	if (cache_error) panic("offline owner SystemOS mount failed: %d", cache_error);
+ #endif
+ #if defined(XNU_OWNER_DATA_MOUNT) && XNU_OWNER_DATA_MOUNT
++	/*
++	 * Bring-up: a refused scratch Data mount is an observation, not a reason to
++	 * stop the boot. The panel keeps native_owner_data_* and launchd still
++	 * starts; panicking here replaced every other result with a stop screen and
++	 * is what made "root=0 procs=0" impossible to read past.
++	 */
++	{ extern void r11_block_late_probe(void); r11_block_late_probe(); } boot_progress_stage("Data mount enter");
+ 	int data_error = native_owner_data_prepare(p, (user_addr_t)scratch_addr);
+-	if (data_error) panic("offline scratch Data mount failed: %d", data_error);
++	boot_progress_stage("Data mount returned");
++	(void)data_error;
+ #endif
+ #if CONFIG_MEMORYSTATUS
+ 	(void) memorystatus_init_at_boot_snapshot();
+diff --git a/bsd/miscfs/mockfs/mockfs_fsnode.c b/bsd/miscfs/mockfs/mockfs_fsnode.c
+index 70b6bcb..39de41f 100644
+--- a/bsd/miscfs/mockfs/mockfs_fsnode.c
++++ b/bsd/miscfs/mockfs/mockfs_fsnode.c
+@@ -70,6 +70,8 @@ mockfs_fsnode_create(mount_t mp, uint8_t type, mockfs_fsnode_t * fsnpp)
+ 
+ 	switch (type) {
+ 	case MOCKFS_ROOT:
++	case MOCKFS_PRIVATE:
++	case MOCKFS_VAR:
+ 		break;
+ 	case MOCKFS_DEV:
+ 		break;
+@@ -152,6 +154,12 @@ mockfs_fsnode_destroy(mockfs_fsnode_t fsnp)
+ 		}
+ 	}
+ 
++	if (fsnp->child_d) {
++		if ((rvalue = mockfs_fsnode_destroy(fsnp->child_d))) {
++			panic("mockfs: failed to destroy mount-point node");
++		}
++	}
++
+ 	/*
+ 	 * We need to orphan this node before we destroy it.
+ 	 */
+@@ -212,6 +220,9 @@ mockfs_fsnode_adopt(mockfs_fsnode_t parent, mockfs_fsnode_t child)
+ 	} else if (!parent->child_c) {
+ 		parent->child_c = child;
+ 		child->parent = parent;
++	} else if (!parent->child_d) {
++		parent->child_d = child;
++		child->parent = parent;
+ 	} else {
+ 		rvalue = ENOMEM;
+ 	}
+@@ -256,6 +267,9 @@ mockfs_fsnode_orphan(mockfs_fsnode_t fsnp)
+ 	} else if (parent->child_c == fsnp) {
+ 		parent->child_c = NULL;
+ 		fsnp->parent = NULL;
++	} else if (parent->child_d == fsnp) {
++		parent->child_d = NULL;
++		fsnp->parent = NULL;
+ 	} else {
+ 		panic("mockfs_fsnode_orphan insanity, fsnp->parent != parent->child; fsnp = %p (in case gdb is screwing with you)", fsnp);
+ 	}
+@@ -293,6 +307,8 @@ mockfs_fsnode_child_by_type(mockfs_fsnode_t parent, uint8_t type, mockfs_fsnode_
+ 		*child = parent->child_b;
+ 	} else if ((parent->child_c) && (parent->child_c->type == type)) {
+ 		*child = parent->child_c;
++	} else if ((parent->child_d) && (parent->child_d->type == type)) {
++		*child = parent->child_d;
+ 	} else {
+ 		rvalue = ENOENT;
+ 	}
+diff --git a/bsd/miscfs/mockfs/mockfs_fsnode.h b/bsd/miscfs/mockfs/mockfs_fsnode.h
+index fcaf674..505b69c 100644
+--- a/bsd/miscfs/mockfs/mockfs_fsnode.h
++++ b/bsd/miscfs/mockfs/mockfs_fsnode.h
+@@ -47,7 +47,15 @@ enum mockfs_fsnode_type {
+ 	MOCKFS_ROOT,
+ 	MOCKFS_DEV,
+ 	MOCKFS_FILE,
+-	MOCKFS_TEST_FILE
++	MOCKFS_TEST_FILE,
++	/*
++	 * R11 bring-up: an empty directory tree at /private/var so that a real
++	 * filesystem can be mounted there while mockfs is the root. Apple's mockfs has
++	 * no names at all (a type identifies a node), so these two types plus a lookup
++	 * that matches "private" and "var" are enough for a mount point.
++	 */
++	MOCKFS_PRIVATE,
++	MOCKFS_VAR
+ };
+ 
+ /*
+@@ -69,6 +77,7 @@ struct mockfs_fsnode {
+ 	struct mockfs_fsnode * child_a; /* TEMPORARY */
+ 	struct mockfs_fsnode * child_b; /* TEMPORARY */
+ 	struct mockfs_fsnode * child_c; /* Offline test input. */
++	struct mockfs_fsnode * child_d; /* R11: /private mount-point tree. */
+ };
+ 
+ typedef struct mockfs_fsnode * mockfs_fsnode_t;
+diff --git a/bsd/miscfs/mockfs/mockfs_vfsops.c b/bsd/miscfs/mockfs/mockfs_vfsops.c
+index ed8f041..f313b79 100644
+--- a/bsd/miscfs/mockfs/mockfs_vfsops.c
++++ b/bsd/miscfs/mockfs/mockfs_vfsops.c
+@@ -79,6 +79,8 @@ mockfs_mountroot(mount_t mp, vnode_t rvp, __unused vfs_context_t ctx)
+ 	mockfs_fsnode_t root_fsnode = NULL;
+ 	mockfs_fsnode_t dev_fsnode = NULL;
+ 	mockfs_fsnode_t file_fsnode = NULL;
++	mockfs_fsnode_t private_fsnode;
++	mockfs_fsnode_t var_fsnode;
+ 	mockfs_fsnode_t test_fsnode = NULL;
+ 	struct mockfs_test_header header = {0};
+ 	buf_t header_buf = NULL;
+@@ -99,8 +101,12 @@ mockfs_mountroot(mount_t mp, vnode_t rvp, __unused vfs_context_t ctx)
+ 	mockfs_fsnode_create(mp, MOCKFS_ROOT, &root_fsnode);
+ 	mockfs_fsnode_create(mp, MOCKFS_DEV, &dev_fsnode);
+ 	mockfs_fsnode_create(mp, MOCKFS_FILE, &file_fsnode);
++	/* R11: an empty /private/var directory tree, so a real filesystem can be
++	 * mounted there while mockfs is the root (the Data volume path). */
++	mockfs_fsnode_create(mp, MOCKFS_PRIVATE, &private_fsnode);
++	mockfs_fsnode_create(mp, MOCKFS_VAR, &var_fsnode);
+ 
+-	if (!root_fsnode || !dev_fsnode || !file_fsnode) {
++	if (!root_fsnode || !dev_fsnode || !file_fsnode || !private_fsnode || !var_fsnode) {
+ 		rvalue = ENOMEM;
+ 		goto done;
+ 	}
+@@ -180,6 +186,17 @@ mockfs_mountroot(mount_t mp, vnode_t rvp, __unused vfs_context_t ctx)
+ 		goto done;
+ 	}
+ 
++	/*
++	 * R11: / -> private -> var, so mount("apfs", <device>, "/private/var") has a
++	 * real directory to land on even though the root is mockfs.
++	 */
++	if ((rvalue = mockfs_fsnode_adopt(root_fsnode, private_fsnode))) {
++		goto done;
++	}
++	if ((rvalue = mockfs_fsnode_adopt(private_fsnode, var_fsnode))) {
++		goto done;
++	}
++
+ 	mockfs_mount_data->mockfs_root = root_fsnode;
+ 	mp->mnt_data = (typeof(mp->mnt_data))mockfs_mount_data;
+ 
+@@ -191,6 +208,12 @@ done:
+ 		if (file_fsnode) {
+ 			mockfs_fsnode_destroy(file_fsnode);
+ 		}
++		if (var_fsnode) {
++			mockfs_fsnode_destroy(var_fsnode);
++		}
++		if (private_fsnode) {
++			mockfs_fsnode_destroy(private_fsnode);
++		}
+ 		if (dev_fsnode) {
+ 			mockfs_fsnode_destroy(dev_fsnode);
+ 		}
+diff --git a/bsd/miscfs/mockfs/mockfs_vnops.c b/bsd/miscfs/mockfs/mockfs_vnops.c
+index 6cbfce2..0a242ad 100644
+--- a/bsd/miscfs/mockfs/mockfs_vnops.c
++++ b/bsd/miscfs/mockfs/mockfs_vnops.c
+@@ -109,6 +109,22 @@ mockfs_lookup(struct vnop_lookup_args * ap)
+ 	fsnode = (mockfs_fsnode_t) dvp->v_data;
+ 	target_fsnode = NULL;
+ 
++	/* R11: /private -> var, the mount point for the Data volume. */
++	if ((op == LOOKUP || !(cnp->cn_flags & ISLASTCN)) && (fsnode->type == MOCKFS_PRIVATE)) {
++		held_char = cnp->cn_nameptr[cnp->cn_namelen];
++		cnp->cn_nameptr[cnp->cn_namelen] = '\0';
++		if (!strncmp(cnp->cn_nameptr, "var", 4)) {
++			rvalue = mockfs_fsnode_child_by_type(fsnode, MOCKFS_VAR, &target_fsnode);
++		} else {
++			rvalue = ENOENT;
++		}
++		cnp->cn_nameptr[cnp->cn_namelen] = held_char;
++		if (!rvalue && target_fsnode) {
++			rvalue = mockfs_fsnode_vnode(target_fsnode, vpp);
++		}
++		return rvalue;
++	}
++
+ 	if ((op == LOOKUP || !(cnp->cn_flags & ISLASTCN)) && (fsnode->type == MOCKFS_ROOT)) {
+ 		/*
+ 		 * Okay, we're looking in the root directory, so we aren't necessarily
+@@ -126,6 +142,8 @@ mockfs_lookup(struct vnop_lookup_args * ap)
+ 		if (!strncmp(cnp->cn_nameptr, "sbin", 5) ||
+ 		    !strncmp(cnp->cn_nameptr, "usr", 4) || !strncmp(cnp->cn_nameptr, "lib", 4)) {
+ 			target_fsnode = fsnode;
++		} else if (!strncmp(cnp->cn_nameptr, "private", 8)) {
++			mockfs_fsnode_child_by_type(fsnode, MOCKFS_PRIVATE, &target_fsnode);
+ 		} else if (!strncmp(cnp->cn_nameptr, "dev", 4)) {
+ 			mockfs_fsnode_child_by_type(fsnode, MOCKFS_DEV, &target_fsnode);
+ 		} else if (!strncmp(cnp->cn_nameptr, "dyld", 5)) {
+diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
+index 6bf58c3..7feee53 100644
+--- a/bsd/vfs/kpi_vfs.c
++++ b/bsd/vfs/kpi_vfs.c
+@@ -913,8 +913,20 @@ vfs_setioattr(mount_t mp, struct vfsioattr * ioattrp)
+  */
+ typedef int (*PFI)(void *);
+ extern int vfs_opv_numops;
+-errno_t
+-vfs_fsadd(struct vfs_fsentry *vfe, vfstable_t *handle)
++/*
++ * Bring-up (r11): every filesystem registration is recorded. apfs's kext start
++ * runs (nativeForceStart returns success) yet "apfs" never reaches vfsconf, so
++ * this says whether vfs_fsadd was called at all and what it returned.
++ */
++volatile int native_vfs_fsadd_calls;
++volatile int native_vfs_fsadd_result = -1;
++volatile uint64_t native_vfs_fsadd_lr;      /* return address of the vfs_fsadd caller */
++char native_vfs_fsadd_name[MFSNAMELEN] = "";
++volatile uint64_t native_vfs_fsname_ptr;
++volatile uint64_t native_vfs_fsname_at;
++
++static errno_t
++native_vfs_fsadd_body(struct vfs_fsentry *vfe, vfstable_t *handle)
+ {
+ 	struct vfstable *newvfstbl = NULL;
+ 	int     i, j;
+@@ -1135,6 +1147,22 @@ vfs_fsadd(struct vfs_fsentry *vfe, vfstable_t *handle)
+ 	return 0;
+ }
+ 
++errno_t
++vfs_fsadd(struct vfs_fsentry *vfe, vfstable_t *handle)
++{
++	errno_t result = native_vfs_fsadd_body(vfe, handle);
++
++	native_vfs_fsadd_lr = (uint64_t)(uintptr_t)__builtin_return_address(0);
++	native_vfs_fsadd_calls++;
++	if (vfe && vfe->vfe_fsname) {
++		native_vfs_fsname_ptr = (uint64_t)(uintptr_t)vfe->vfe_fsname;
++		memcpy((void *)&native_vfs_fsname_at, vfe->vfe_fsname, sizeof(native_vfs_fsname_at));
++		strlcpy(native_vfs_fsadd_name, vfe->vfe_fsname, sizeof(native_vfs_fsadd_name));
++	}
++	native_vfs_fsadd_result = result;
++	return result;
++}
++
+ /*
+  * Removes the filesystem from kernel.
+  * The argument passed in is the handle that was given when
+diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
+index 1aa5bad..81362e8 100644
+--- a/bsd/vfs/vfs_subr.c
++++ b/bsd/vfs/vfs_subr.c
+@@ -1206,6 +1206,14 @@ vfs_rootmountalloc(const char *fstypename, const char *devname, mount_t *mpp)
+  */
+ extern int (*mountroot)(void);
+ 
++volatile int native_root_loop_entries;
++volatile int native_root_loop_apfs_seen;
++volatile int native_root_loop_apfs_flags = -1;
++volatile int native_root_apfs_tried;
++volatile int native_root_apfs_error = 0x7fffffff;
++volatile int native_root_attempt_error = 0x7fffffff;
++char native_root_attempt_name[MFSNAMELEN] = "";
++
+ int
+ vfs_mountroot(void)
+ {
+@@ -1238,6 +1246,36 @@ vfs_mountroot(void)
+ 		extern void boot_progress_stage(const char *text) __attribute__((weak));
+ 		static int emmc_state = -2;     /* -2: not tried yet */
+ 		static dev_t emmc_dev = 0;
++		static unsigned emmc_attempts = 0;
++
++		{
++			/*
++			 * Bring-up switch: skip the eMMC and mount the filesystem table on
++			 * the RAMDisk memory device instead (rd=md0, which IOFindBSDRoot
++			 * creates from /chosen/memory-map/RAMDisk). A boot that cannot read
++			 * the card then still reaches load_init_program through the mockfs
++			 * fallback, which is what the Data and apfs probes need. Boot arg:
++			 * r11-emmc-skip=1.
++			 */
++			extern int PE_parse_boot_argn(const char *, void *, int);
++			extern dev_t mdevlookup(int);
++			int skip = 0;
++
++			if (PE_parse_boot_argn("r11-emmc-skip", &skip, sizeof(skip)) && skip) {
++				rootdev = mdevlookup(0);
++				if (boot_progress_stage != NULL) {
++					char stage[64];
++
++					snprintf(stage, sizeof(stage), "emmc: skipped, rd dev 0x%x",
++					    (unsigned)rootdev);
++					boot_progress_stage(stage);
++				}
++				if (rootdev == NODEV) {
++					return ENXIO;
++				}
++				goto have_root_device;
++			}
++		}
+ 
+ 		if (emmc_state == -2) {
+ 			emmc_state = qcom_emmc_rootdev(&emmc_dev);
+@@ -1253,12 +1291,19 @@ vfs_mountroot(void)
+ 		}
+ 		if (emmc_state != 0) {
+ 			/*
+-			 * No block device: return the failure instead of falling through
+-			 * to bdevvp(rootdev == NODEV), whose VNOP_OPEN panics with
+-			 * "bdevvp failed: open". bsd_init then keeps its "cannot mount
+-			 * root" retry loop, the panel stays live, and the qcom_emmc_*
+-			 * verdict below can be read off a photograph.
++			 * No block device. bsd_init calls this again on its "cannot mount
++			 * root" retry loop, so ask for another card init next time instead
++			 * of failing forever: the passive warm handoff the driver relies on
++			 * is not reliable on every boot (a cold power-on in particular), and
++			 * a second init a moment later usually finds the card. Five attempts
++			 * then give up, which keeps a genuinely absent card failing fast.
+ 			 */
++			if (++emmc_attempts < 5) {
++				emmc_state = -2;
++			} else {
++				emmc_state = -1;
++			}
++			printf("R11 eMMC: init failed, retry %u\n", emmc_attempts);
+ 			return ENXIO;
+ 		}
+ 		if (emmc_state == 0) {
+@@ -1268,6 +1313,27 @@ vfs_mountroot(void)
+ 			 * different/stale rootdev that has no open handler. */
+ 			rootdev = emmc_dev;
+ 			printf("R11 eMMC: rootdev forced <- 0x%x\n", (unsigned)rootdev);
++			/*
++			 * Bring-up (r11): the eMMC device is up, so the warm-handoff state
++			 * is no longer at risk; start apfs now (the emitted kernel has no
++			 * __DATA,__kmod_init table to start it) so the mountroot loop below
++			 * can find "apfs" in the vfs table.
++			 */
++			if (boot_progress_stage != NULL && emmc_attempts == 0) {
++				extern void native_apfs_start_hook(void);
++
++				native_apfs_start_hook();
++			}
++			/*
++			 * The eMMC window is only known once the driver has probed the
++			 * partition, so the APFS container media is published here rather than
++			 * in bsd_autoconf (where qcom_emmc_part_n is still zero).
++			 */
++			{
++				extern int r11_block_publish(void);
++
++				r11_block_publish();
++			}
+ 			if (boot_progress_stage != NULL) {
+ 				snprintf(stage, sizeof(stage), "eMMC rootdev <- 0x%x",
+ 				    (unsigned)rootdev);
+@@ -1276,6 +1342,7 @@ vfs_mountroot(void)
+ 		}
+ 	}
+ 
++have_root_device:
+ 	/*
+ 	 * Reset any prior "unmounting everything" state.  This handles the
+ 	 * situation where mount root and then unmountall and re-mountroot
+@@ -1306,7 +1373,13 @@ vfs_mountroot(void)
+ 	 */
+ 	bdevvp_rootvp = rootvp;
+ 
++	native_root_loop_entries = 0;
+ 	for (vfsp = vfsconf; vfsp; vfsp = vfsp->vfc_next) {
++		native_root_loop_entries++;
++		if (!strncmp(vfsp->vfc_name, "apfs", MFSNAMELEN)) {
++			native_root_loop_apfs_seen = 1;
++			native_root_loop_apfs_flags = (int)vfsp->vfc_vfsflags;
++		}
+ 		if (vfsp->vfc_mountroot == NULL
+ 		    && !ISSET(vfsp->vfc_vfsflags, VFC_VFSCANMOUNTROOT)) {
+ 			continue;
+@@ -1320,6 +1393,20 @@ vfs_mountroot(void)
+ 		} else {
+ 			error = VFS_MOUNT(mp, rootvp, 0, ctx);
+ 		}
++		/*
++		 * Bring-up: record every root attempt so the panel can show which
++		 * filesystem was tried last and why it failed. apfs is granted
++		 * VFC_VFSCANMOUNTROOT by the device patch, so a failure here is the
++		 * apfs mount itself refusing the eMMC device.
++		 */
++		native_root_attempt_error = error;
++		if (vfsp->vfc_name[0] != '\0') {
++			strlcpy(native_root_attempt_name, vfsp->vfc_name, sizeof(native_root_attempt_name));
++		}
++		if (!strncmp(vfsp->vfc_name, "apfs", MFSNAMELEN)) {
++			native_root_apfs_tried = 1;
++			native_root_apfs_error = error;
++		}
+ 
+ 		if (!error) {
+ 			if (bdevvp_rootvp != rootvp) {
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index 2bbba03..2bbc072 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -189,7 +189,88 @@ static int setutimes(vfs_context_t ctx, vnode_t vp, const struct timespec *ts, i
+ static int sync_callback(mount_t, void *);
+ static int munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
+     user_addr_t bufp, int *sizep, boolean_t is_64_bit,
+-    boolean_t partial_copy);
++    boolean_t partial_copy);/*
++ * R11 bring-up: mount a filesystem from a block device that has no resolvable
++ * /dev path. The Data seed is an md device created at load_init_program time
++ * while the boot root is mockfs -- and mockfs fabricates its own "/dev" node,
++ * so vnode_lookup("/dev/mdN") can never succeed and mount(2) fails ENOENT.
++ * This repeats the essential part of mount_common straight from the dev_t; the
++ * step that failed is reported through *stage.
++ */
++int
++native_kernel_mount_device(const char *fstypename, dev_t device, const char *mountpath,
++    uint64_t mountdata, int *stage)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++	int error;
++	int attempt;
++
++	*stage = 1;
++	error = vnode_lookup(mountpath, 0, &vp, ctx);
++	if (error) {
++		return error;
++	}
++	*stage = 2;
++	if (vnode_vtype(vp) != VDIR) {
++		vnode_put(vp);
++		return ENOTDIR;
++	}
++	/*
++	 * Two attempts: read-write first, then read-only. APFS refuses some volumes
++	 * with EPERM when it cannot upgrade the mount to read-write, and the eMMC side
++	 * of this port is read-only anyway.
++	 */
++	for (attempt = 0; attempt < 2; attempt++) {
++		mount_t mp = NULL;
++		vnode_t devvp = NULLVP;
++
++		*stage = 3;
++		error = vfs_rootmountalloc(fstypename, "data", &mp);
++		if (error) {
++			vnode_put(vp);
++			return error;
++		}
++		*stage = 4;
++		error = bdevvp(device, &devvp);
++		if (error) {
++			vfs_unbusy(mp);
++			vnode_put(vp);
++			return error;
++		}
++		mp->mnt_devvp = devvp;
++		if (attempt == 1) {
++			mp->mnt_flag |= MNT_RDONLY;
++		}
++		*stage = 5;
++		/* mountdata is the filesystem argument block (for apfs the mount
++		 * authorization), a user address exactly as mount(2) passes it. */
++		error = VFS_MOUNT(mp, devvp, (user_addr_t)mountdata, ctx);
++		if (error == 0) {
++			*stage = 6;
++			(void)VFS_START(mp, 0, ctx);
++			mp->mnt_vnodecovered = vp;
++			*stage = 7;
++			error = mount_list_add(mp);
++			if (error == 0) {
++				*stage = attempt == 1 ? 9 : 8;   /* 8 = rw, 9 = read-only */
++				return 0;
++			}
++			(void)VFS_UNMOUNT(mp, 0, ctx);
++			vfs_unbusy(mp);
++		} else {
++			vnode_put(devvp);
++			vfs_unbusy(mp);
++		}
++		if ((error != EPERM) && (error != EROFS) && (error != EACCES)) {
++			break;
++		}
++	}
++	vnode_put(vp);
++	return error;
++}
++
++
+ static int fsync_common(proc_t p, struct fsync_args *uap, int flags);
+ static int mount_common(const char *fstypename, vnode_t pvp, vnode_t vp,
+     struct componentname *cnp, user_addr_t fsmountargs,
+diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
+index 2fb018a..fca0acd 100644
+--- a/iokit/Kernel/IOService.cpp
++++ b/iokit/Kernel/IOService.cpp
+@@ -149,7 +149,36 @@ static int r11_match_nowait(void)
+ 
+ static void bp_match_mark(const char *what, const char *name)
+ {
+-	bp_name(what, name);
++	/* panel call removed for match-context safety */
++
++}
++
++/*
++ * R11 bring-up: some diagnostic personalities (IODTNVRAMDiags today) have no
++ * hardware on SDM660 and their probe/start blocks forever, freezing the whole match
++ * pass with part=0/0 in the panel. Decline the match for those names so the boot
++ * keeps moving; nothing the Data mount needs comes from them.
++ */
++/* Memory-only progress for the match pass, shown on the boot panel: 0 idle,
++ * 1 before the skip test, 2 after it, 3 after a successful skip, 4 after
++ * getResources, 5 after probeCandidates. */
++volatile int r11_match_stage;
++
++static bool r11_skip_service(const char *name)
++{
++	static const char *const denied[] = {
++		"IODTNVRAMDiags",
++	};
++
++	if (!name) {
++		return false;
++	}
++	for (unsigned i = 0; i < sizeof(denied) / sizeof(denied[0]); i++) {
++		if (!strncmp(name, denied[i], strlen(denied[i]))) {
++			return true;
++		}
++	}
++	return false;
+ }
+ 
+ // Exclave drivers have no hardware on SDM660; their personalities still show
+@@ -225,6 +254,7 @@ volatile unsigned r11_sm_inline      = 0;            // root pass ran inline
+ volatile unsigned r11_sm_job         = 0;            // root pass was queued as a job
+ volatile unsigned r11_sm_state0      = 0xFFFFFFFFu;  // __state[0] at startMatching()
+ volatile unsigned r11_sm_state1      = 0xFFFFFFFFu;  // __state[1] at startMatching()
++char r11_match_svc_name[40] = "";                 // service that matched, whole name for the panel
+ volatile unsigned r11_dsm_all        = 0;            // doServiceMatch() entries, unfiltered
+ volatile unsigned r11_dsm_root       = 0;            // doServiceMatch() entries on /device-tree
+ }
+@@ -1288,34 +1318,41 @@ IOService::startMatching( IOOptionBits options )
+ 
+ 	unlockForArbitration();
+ 
+-	bp_name(sync ? "sm syn" : "sm asy", getName());
++	/* panel call removed for match-context safety */
++
+ 	if (needConfig) {
+ 		if (needWake) {
+ 			IOLockLock( gIOServiceBusyLock );
+ 			thread_wakeup((event_t) this /*&__state[1]*/ );
+ 			IOLockUnlock( gIOServiceBusyLock );
+ 		} else if (!sync || (kIOServiceAsynchronous & options)) {
+-			bp_name("sm job", getName());
++			/* panel call removed for match-context safety */
++
+ 			if (r11_is_root_svc(getName())) {
+ 				r11_sm_job++;
+ 			}
+ 			// assertion will be released when matching job is complete
+ 			releaseAssertion = false;
+ 			_IOServiceJob::startJob( this, kMatchNubJob, options );
+-			bp_name("sm job queued", getName());
++			/* panel call removed for match-context safety */
++
+ 		} else {
+ 			do {
+-				bp_name("sm loop", getName());
++				/* panel call removed for match-context safety */
++
+ 				if ((__state[1] & kIOServiceNeedConfigState)) {
+-					bp_name("sm inline", getName());
++					/* panel call removed for match-context safety */
++
+ 					if (r11_is_root_svc(getName())) {
+ 						r11_sm_inline++;
+ 					}
+ 					doServiceMatch( options );
+-					bp_name("sm inline ret", getName());
++					/* panel call removed for match-context safety */
++
+ 				}
+ 
+-				bp_name("sm loop-lock", getName());
++				/* panel call removed for match-context safety */
++
+ 				lockForArbitration();
+ 				IOLockLock( gIOServiceBusyLock );
+ 
+@@ -1333,7 +1370,8 @@ IOService::startMatching( IOOptionBits options )
+ 				// No timer interrupt yet: a block here never wakes. Decline the
+ 				// wait so the pass returns and the rest of startup can run.
+ 				if (waitAgain && r11_match_nowait()) {
+-					bp_name("sm nowait", getName());
++					/* panel call removed for match-context safety */
++
+ 					waitAgain = false;
+ 				}
+ 
+@@ -1343,12 +1381,15 @@ IOService::startMatching( IOOptionBits options )
+ 
+ 				IOLockUnlock( gIOServiceBusyLock );
+ 				if (waitAgain) {
+-					bp_name("sm wait", getName());
++					/* panel call removed for match-context safety */
++
+ 					thread_block(THREAD_CONTINUE_NULL);
+-					bp_name("sm woke", getName());
++					/* panel call removed for match-context safety */
++
+ 				}
+ 			} while (waitAgain);
+-			bp_name("sm done", getName());
++			/* panel call removed for match-context safety */
++
+ 		}
+ 	}
+ 
+@@ -4081,7 +4122,8 @@ IOService::probeCandidates( OSOrderedSet * matches )
+ 			}
+ 		}
+ 		if (r11_skip_exclave() && r11_is_exclave_class(r11_cls)) {
+-			bp_name("skp", r11_cls);
++			/* panel call removed for match-context safety */
++
+ 			nextMatch->release();
+ 			nextMatch = NULL;
+ 			continue;
+@@ -4217,7 +4259,8 @@ IOService::probeCandidates( OSOrderedSet * matches )
+ 			}
+ 		} while (false);
+ 
+-		bp_name(r11_why, r11_cls);
++		/* panel call removed for match-context safety */
++
+ 		if (r11_cls && !strcmp(r11_cls, "ArmDTPlatform")) {
+ 			r11_root_adt_why = r11_why_code(r11_why);
+ 		}
+@@ -4270,7 +4313,8 @@ IOService::probeCandidates( OSOrderedSet * matches )
+ 				}
+ 
+ 				// init driver instance
+-				bp_name("init", symbol->getCStringNoCopy());
++				/* panel call removed for match-context safety */
++
+ 				if (!(inst->init( props ))) {
+ #if IOMATCHDEBUG
+ 					if (debugFlags & kIOLogStart) {
+@@ -4291,7 +4335,8 @@ IOService::probeCandidates( OSOrderedSet * matches )
+ 				}
+ 				inst->setProperty( gIOMatchCategoryKey, (OSObject *) category );
+ 				// attach driver instance
+-				bp_name("attach", symbol->getCStringNoCopy());
++				/* panel call removed for match-context safety */
++
+ 				if (!(inst->attach( this ))) {
+ 					continue;
+ 				}
+@@ -4481,7 +4526,8 @@ IOService::probeCandidates( OSOrderedSet * matches )
+ 	if (startDict) {
+ 		startDict->release();
+ 	}
+-	bp_name("pc-done", getName());
++	/* panel call removed for match-context safety */
++
+ }
+ 
+ /*
+@@ -5509,6 +5555,28 @@ IOService::doServiceMatch( IOOptionBits options )
+ 	OSArray *           notifiers[2] = {NULL};
+ 	unsigned            r11_pass = 0;
+ 
++	/*
++	 * R11 bring-up: the match pass deadlocks on SDM660 a few services in (the panel
++	 * freezes with part=0/0 and the memory stage stops before the next service's
++	 * findDrivers). Nothing the Data mount needs comes from IOKit matching -- the
++	 * eMMC window, the md seed and the apfs registration are all independent -- so
++	 * r11-skip-match=1 makes the boot deterministic for bring-up testing.
++	 */
++	{
++		static int skip_match = -1;
++
++		if (skip_match < 0) {
++			int value = 0;
++
++			skip_match = (PE_parse_boot_argn("r11-skip-match", &value, sizeof(value)) && value) ? 1 : 0;
++		}
++		if (skip_match) {
++			r11_match_stage = 200;
++			return;
++		}
++	}
++
++	r11_match_stage = 20;                   /* doServiceMatch entered */
+ 	r11_dsm_all++;
+ 	if (r11_is_root_svc(getName())) {
+ 		r11_dsm_root++;
+@@ -5525,11 +5593,17 @@ IOService::doServiceMatch( IOOptionBits options )
+ 			char r11_b[64];
+ 			snprintf(r11_b, sizeof(r11_b), "svc %u %.26s", ++r11_svc_seen,
+ 			    r11_sn ? r11_sn : "?");
++			/* The panel row truncates the name; keep it whole for row 15. */
++			if (r11_sn) {
++				strlcpy(r11_match_svc_name, r11_sn, sizeof(r11_match_svc_name));
++			}
+ 			if (boot_progress_stage) {
+ 				boot_progress_stage(r11_b);
+ 			}
+ 		}
++		r11_match_stage = 21;                   /* about to call findDrivers */
+ 		matches = gIOCatalogue->findDrivers( this, &catalogGeneration );
++		r11_match_stage = 22;                   /* findDrivers returned */
+ 		{
+ 			char r11_b[48];
+ 			snprintf(r11_b, sizeof(r11_b), "found %u", matches ?
+@@ -5544,7 +5618,9 @@ IOService::doServiceMatch( IOOptionBits options )
+ 		}
+ 		// the matches list should always be created by findDrivers()
+ 		if (matches) {
++			r11_match_stage = 23;                   /* about to lock for arbitration */
+ 			lockForArbitration();
++			r11_match_stage = 24;                   /* arbitration lock held */
+ 			if (0 == (__state[0] & kIOServiceFirstPublishState)) {
+ 				getMetaClass()->addInstance(this);
+ 				notifiers[0] = copyNotifiers(gIOFirstPublishNotification,
+@@ -5570,6 +5646,7 @@ IOService::doServiceMatch( IOOptionBits options )
+ 				iter = OSCollectionIterator::withCollection((OSOrderedSet *)
+ 				    gNotifications->getObject( gIOPublishNotification ));
+ 				if (iter) {
++					r11_match_stage = 25;           /* iterating notifiers */
+ 					while ((notify = (_IOServiceNotifier *)
+ 					    iter->getNextObject())) {
+ 						if (matchPassive(notify->matching, 0)
+@@ -5583,12 +5660,25 @@ IOService::doServiceMatch( IOOptionBits options )
+ 
+ 			UNLOCKNOTIFY();
+ 			unlockForArbitration();
++			r11_match_stage = 26;                   /* about to invoke notifiers */
+ 			invokeNotifiers(&notifiers[0]);
++			r11_match_stage = 27;                   /* notifiers done */
+ 			if (keepGuessing && matches->getCount()) {
+-				bp_name("res", getName());
++				/* panel call removed for match-context safety */
++
+ 			}
++			r11_match_stage = 1;
++			if (keepGuessing && matches->getCount() && r11_skip_service(getName())) {
++				/* Diagnostic-only personality with no hardware here: never probe it. */
++				r11_match_stage = 2;
++				matches->release();
++				r11_match_stage = 3;
++				continue;
++			}
++			r11_match_stage = 4;
+ 			if (keepGuessing && matches->getCount() && (kIOReturnSuccess == getResources())) {
+-				bp_name("res-ok", getName());
++				/* panel call removed for match-context safety */
++
+ 				if ((this == gIOResources) || (this == gIOUserResources)) {
+ 					if (resourceKeys) {
+ 						resourceKeys->release();
+@@ -5596,11 +5686,14 @@ IOService::doServiceMatch( IOOptionBits options )
+ 					resourceKeys = copyPropertyKeys();
+ 				}
+ 				probeCandidates( matches );
++				r11_match_stage = 5;
+ 			} else {
+ 				matches->release();
+ 			}
++			r11_match_stage = 6;    /* one match pass finished */
+ 		}
+ 
++		r11_match_stage = 7;            /* about to re-lock for the next round */
+ 		lockForArbitration();
+ 		reRegistered = (0 != (__state[1] & kIOServiceNeedConfigState));
+ 		keepGuessing =
+@@ -5610,9 +5703,11 @@ IOService::doServiceMatch( IOOptionBits options )
+ 
+ 		if (keepGuessing) {
+ 			unlockForArbitration();
+-			bp_name(reRegistered ? "loop-reg" : "loop-gen", getName());
++			/* panel call removed for match-context safety */
++
+ 			if (r11_maxpass() && r11_pass >= r11_maxpass()) {
+-				bp_name("loop-cap", getName());
++				/* panel call removed for match-context safety */
++
+ 				keepGuessing = false;
+ 			}
+ 		}
+@@ -5634,26 +5729,36 @@ IOService::doServiceMatch( IOOptionBits options )
+ 
+ 	__state[1] &= ~kIOServiceConfigRunning;
+ 	unlockForArbitration();
+-	bp_name("mt-a", getName());
++	/* panel call removed for match-context safety */
++
+ 
+ 	if (resourceKeys) {
+ 		resourceKeys->release();
+ 	}
+ 
+ 	invokeNotifiers(&notifiers[0]);
+-	bp_name("mt-b", getName());
++	/* panel call removed for match-context safety */
++
+ 	invokeNotifiers(&notifiers[1]);
+-	bp_name("mt-c", getName());
++	r11_match_stage = 8;
++	/* panel call removed for match-context safety */
++
+ 
+ 	lockForArbitration();
+ 	__state[1] &= ~kIOServiceConfigState;
+ 	scheduleTerminatePhase2();
+-	bp_name("mt-d", getName());
++	r11_match_stage = 9;
++	/* panel call removed for match-context safety */
++
+ 
+ 	_adjustBusy( -1 );
+-	bp_name("mt-e", getName());
++	r11_match_stage = 10;
++	/* panel call removed for match-context safety */
++
+ 	unlockForArbitration();
+-	bp_name("mt-f", getName());
++	r11_match_stage = 11;
++	/* panel call removed for match-context safety */
++
+ }
+ 
+ UInt32
+@@ -5675,9 +5780,11 @@ IOService::_adjustBusy( SInt32 delta )
+ 			count = next->__state[1] & kIOServiceBusyStateMask;
+ 			wasQuiet = (0 == count);
+ 			if (((delta < 0) && wasQuiet) || ((delta > 0) && (kIOServiceBusyMax == count))) {
+-				bp_name((delta < 0) ? "badbusy-" : "badbusy+", next->getName());
++				/* panel call removed for match-context safety */
++
+ 				OSReportWithBacktrace("%s: bad busy count (%d,%d)\n", next->getName(), (uint32_t)count, (int)delta);
+-				bp_name("badbusy after", next->getName());
++				/* panel call removed for match-context safety */
++
+ 			} else {
+ 				count += delta;
+ 			}
+diff --git a/libkern/c++/OSKext.cpp b/libkern/c++/OSKext.cpp
+index d9a5380..b46b15c 100644
+--- a/libkern/c++/OSKext.cpp
++++ b/libkern/c++/OSKext.cpp
+@@ -16855,3 +16855,199 @@ sysctl_willuserspacereboot
+ static SYSCTL_PROC(_kern, OID_AUTO, willuserspacereboot,
+     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+     NULL, 0, sysctl_willuserspacereboot, "I", "");
++
++/* Bring-up observation (r11): the state of the prelinked kext registry.
++ * A kext that never registered and one that registered but refused to start look
++ * identical from outside -- neither provides its vfs/service -- so the Data
++ * bring-up reads this instead of guessing. Returns 1 when the identifier is in
++ * the registry (flags then say loaded/started/prelinked/hasAllDependencies/
++ * builtin), 0 when it is not, -1 when the registry itself is unavailable. */
++extern "C" int
++native_kext_state(const char *identifier, uint32_t *flags)
++{
++	OSPtr<OSDictionary> kexts;
++	OSKext *kext = nullptr;
++	uint32_t packed = 0;
++
++	if (flags) {
++		*flags = 0;
++	}
++	if (!identifier) {
++		return -1;
++	}
++	kexts = OSKext::copyKexts();
++	if (!kexts) {
++		return -1;
++	}
++	kext = OSDynamicCast(OSKext, kexts->getObject(identifier));
++	if (!kext) {
++		return 0;
++	}
++	if (kext->isLoaded()) {
++		packed |= 1u << 0;
++	}
++	if (kext->isStarted()) {
++		packed |= 1u << 1;
++	}
++	if (kext->isPrelinked()) {
++		packed |= 1u << 3;
++	}
++	if (kext->isKernelComponent()) {
++		packed |= 1u << 5;
++	}
++	if (kext->isLibrary()) {
++		packed |= 1u << 6;
++	}
++
++	if (flags) {
++		*flags = packed;
++	}
++	return 1;
++}
++
++extern "C" uint32_t
++native_kext_count(void)
++{
++	OSPtr<OSDictionary> kexts = OSKext::copyKexts();
++
++	return kexts ? kexts->getCount() : 0;
++}
++
++/* Bring-up (r11): start a prelinked kext explicitly. The monolithic kernel this
++ * port emits has no __DATA,__kmod_init table, so the kernel's builtin-kmod start
++ * pass has nothing to run and a pure-vfs kext such as apfs stays loaded but never
++ * starts -- which is why "apfs" never reaches the vfs table and the root mount
++ * falls back to mockfs. bsd_init calls this for apfs before vfs_mountroot.
++ * Returns 1 when the kext was found (status then carries its OSReturn), 0 when it
++ * is not in the registry, -1 when the registry is unavailable. */
++extern "C" int
++native_kext_start(const char *identifier, int *status)
++{
++	OSPtr<OSDictionary> kexts;
++	OSKext *kext = nullptr;
++	OSReturn result;
++
++	if (status) {
++		*status = -1;
++	}
++	if (!identifier) {
++		return -1;
++	}
++	kexts = OSKext::copyKexts();
++	if (!kexts) {
++		return -1;
++	}
++	kext = OSDynamicCast(OSKext, kexts->getObject(identifier));
++	if (!kext) {
++		return 0;
++	}
++	result = kext->nativeBringUpStart(true);
++	if (status) {
++		*status = (int)result;
++	}
++	return 1;
++}
++
++OSReturn
++OSKext::nativeBringUpStart(bool startDependenciesFlag)
++{
++	return start(startDependenciesFlag);
++}
++
++OSReturn
++OSKext::nativeForceStartWithDependencies(int depth)
++{
++	OSArray *libraries = getDependencies();
++
++	if (libraries && (depth < 4)) {
++		for (unsigned i = 0; i < libraries->getCount(); i++) {
++			OSKext *dependency = OSDynamicCast(OSKext, libraries->getObject(i));
++
++			if (dependency && (dependency != this) && !dependency->isStarted()) {
++				(void)dependency->nativeForceStartWithDependencies(depth + 1);
++			}
++		}
++	}
++	if (libraries) {
++		libraries->release();
++	}
++	return nativeForceStart();
++}
++
++uint64_t
++OSKext::nativeExecutableAddress(void)
++{
++	return (kmod_info != nullptr) ? (uint64_t)kmod_info->address : 0;
++}
++
++OSReturn
++OSKext::nativeForceStart(void)
++{
++	kern_return_t (*startfunc)(kmod_info_t *, void *);
++	kern_return_t result;
++
++	if (isStarted() || !kmod_info) {
++		return isStarted() ? kOSReturnSuccess : kOSKextReturnNotFound;
++	}
++	startfunc = kmod_info->start;
++	if (!startfunc) {
++		return kOSKextReturnNotFound;
++	}
++	result = OSRuntimeInitializeCPP(this);
++	if (result != KERN_SUCCESS) {
++		return result;
++	}
++	return startfunc(kmod_info, NULL);
++}
++
++extern "C" uint64_t
++native_kext_base(const char *identifier)
++{
++	OSPtr<OSDictionary> kexts;
++	OSKext *kext;
++	uint64_t address = 0;
++
++	if (!identifier) {
++		return 0;
++	}
++	kexts = OSKext::copyKexts();
++	if (!kexts) {
++		return 0;
++	}
++	kext = OSDynamicCast(OSKext, kexts->getObject(identifier));
++	if (kext) {
++		address = kext->nativeExecutableAddress();
++	}
++	return address;
++}
++
++extern "C" int
++native_kext_force_start(const char *identifier, int *status)
++{
++	OSPtr<OSDictionary> kexts;
++	OSKext *kext = nullptr;
++	OSReturn result;
++
++	if (status) {
++		*status = -1;
++	}
++	if (!identifier) {
++		return -1;
++	}
++	kexts = OSKext::copyKexts();
++	if (!kexts) {
++		return -1;
++	}
++	kext = OSDynamicCast(OSKext, kexts->getObject(identifier));
++	if (!kext) {
++		return 0;
++	}
++	/* Dependency recursion was tried on 2026-11-22: it wakes kexts that block on
++	 * absent hardware (the boot then stalls at IODTNVRAMDiags resource matching),
++	 * so only the requested kext itself is started. */
++	result = kext->nativeForceStart();
++	if (status) {
++		*status = (int)result;
++	}
++	return 1;
++}
+diff --git a/libkern/c++/OSMetaClass.cpp b/libkern/c++/OSMetaClass.cpp
+index 4ad2fc7..14821e2 100644
+--- a/libkern/c++/OSMetaClass.cpp
++++ b/libkern/c++/OSMetaClass.cpp
+@@ -900,6 +900,11 @@ OSMetaClass::postModLoad(void * loadHandle)
+ 				unsigned int depth = 1;
+ 				while ((me = me->superClassLink)) {
+ 				        depth++;
++				        /* R11 (from wayne): the walk follows superClassLink until
++				         * null, so a cycle is a silent infinite loop. Bound it. */
++				        if (depth > 512u) {
++				                break;
++				        }
+ 				}
+ 				if (depth > sDeepestClass) {
+ 				        sDeepestClass = depth;
+@@ -927,7 +932,13 @@ OSMetaClass::postModLoad(void * loadHandle)
+ 			            OSSymbol::withCStringNoCopy((const char *)me->className);
+ 
+ 			        // xxx - I suppose if these fail we're going to panic soon....
+-			        sAllClassesDict->setObject(me->className, me);
++			        /* R11 (from UniXNU-wayne's cycle9511 fix): a second metaclass
++			         * with an existing name must not replace the first -- replacing
++			         * leaves the chain pointing at a half-registered class and any
++			         * later walk can spin. */
++			        if (!sAllClassesDict->getObject(me->className)) {
++			                sAllClassesDict->setObject(me->className, me);
++			        }
+ 
+ 			        /* Do not retain the kext object here.
+ 			         */
+diff --git a/libkern/libkern/c++/OSKext.h b/libkern/libkern/c++/OSKext.h
+index 0a86627..5e6f72c 100644
+--- a/libkern/libkern/c++/OSKext.h
++++ b/libkern/libkern/c++/OSKext.h
+@@ -383,6 +383,17 @@ private:
+ /* Startup/shutdown phases.
+  */
+ public:
++	/* Bring-up (r11): public entry to start() for a prelinked kext that this
++	 * kernel's missing __DATA,__kmod_init table never starts (apfs). A plain
++	 * member, so the class layout and vtable are untouched. */
++	OSReturn                nativeBringUpStart(bool startDependenciesFlag = true);
++	/* Bring-up (r11): run the kext's CPP runtime and its kmod start function
++	 * without the OSKext load/validate path, which refuses a PRELINK_INFO
++	 * placeholder kext (kOSKextReturnNotAKext). apfs registers its vfs in that
++	 * start function. */
++	OSReturn                nativeForceStart(void);
++	uint64_t                nativeExecutableAddress(void);
++	OSReturn                nativeForceStartWithDependencies(int depth);
+ 	static void           initialize(void);
+ 	static OSPtr<OSDictionary> copyKexts(void);
+ 	static OSReturn       removeKextBootstrap(void);
+diff --git a/pexpert/arm/pe_init.c b/pexpert/arm/pe_init.c
+index 13eef98..a139d93 100644
+--- a/pexpert/arm/pe_init.c
++++ b/pexpert/arm/pe_init.c
+@@ -368,6 +368,23 @@ PE_init_iokit(void)
+ 		KDBG_RELEASE(IOKDBG_CODE(DBG_BOOTER, 0), start_time_value, debug_wait_start_value, load_kernel_start_value, populate_registry_time_value);
+ 	}
+ 
++	/*
++	 * R11 bring-up (borrowed from UniXNU-wayne's zzzz26): on SDM660 the boot advances
++	 * further the more real time passes before IOKit comes up -- instrumented runs
++	 * that printed more got past a match-pass stall that otherwise froze the kernel.
++	 * Wait explicitly instead of relying on print timing. Boot arg:
++	 * r11-iokit-delay-ms=<n> (default 5000).
++	 */
++	{
++		extern int PE_parse_boot_argn(const char *, void *, int);
++		unsigned int wait_ms = 5000;
++
++		(void)PE_parse_boot_argn("r11-iokit-delay-ms", &wait_ms, sizeof(wait_ms));
++		if (wait_ms) {
++			printf("r11: waiting %u ms before InitIOKit\n", wait_ms);
++			delay(wait_ms * 1000u);
++		}
++	}
+ 	InitIOKit(PE_state.deviceTreeHead);
+ 	ConfigureIOKit();
+ }

@@ -182,6 +182,38 @@ Boot image: `boot-control/boot-r11-xnu-shngroot.img`
 (`sha256 413f1a758146c0cbd97ede978eb966be44e6e5fe94880aa564273efac74f09e3`),
 kernel `396e7e5f…`.
 
+### APFS Data volume mount breakthrough — 2026-12-09 (`diag125`)
+
+The full IOKit storage and APFS container stack is now working on hardware, and
+the APFS Data volume mounts read-write onto `/private/var`:
+
+- **IOKit ABI & eMMC block path**: Fixed `IOService`/`IOMedia` vtable mismatches
+  (header ordering `-idirafter` for macOS kernel headers + iOS `IOStorage.h`
+  overlay in `drivers/storage-abi/`), eliminated publish re-entrancy and SDHCI
+  lock contention (`qcom_emmc_read_blocks_locked`), and stabilized PIO reads
+  with CMD+DAT reset and retry (`NXSB` verified at `0xa70822`, synthesizing
+  `/dev/disk2s1` `SydneyF20F66.D` via `AppleAPFSContainerScheme` →
+  `AppleAPFSContainer`).
+- **Writable RAM-backed APFS Data volume**: Added a second, writable
+  `WayneBlockDevice` instance (`r11_publish_ram_data`) backed by the DarwinBoot
+  4 MiB Data seed (`/chosen/memory-map/RAMDisk`), which synthesizes `/dev/disk3s1`
+  (`Data`, UUID `9AFDD6E6...`) and mounts read-write on `/private/var` on the
+  first `mount(2)` call.
+
+Hardware panel evidence (`diag125`, `f029.7.jpg`):
+
+```text
+time=87s idle=0s IRQ=19530898 monitor=28 lost=1943575 root=0 procs=2 free=749888
+emmc d1=4546492050415254 sig=EFI PART part=a70822/111196093 ok=1 gpt=7202
+part mnt /dev/disk3s1(Data/9AFDD6E6) e1=0 e2=0 e3=-1 km=-1/0
+data1 st=4 err=0 vp=0 de=0 bs=73 wt=2 fn=apfs
+data2 pc=2 pn=111196093 es=7 bd=3/14
+```
+
+Boot image: `boot-control/boot-r11-data-diag125.img`
+(`sha256 2ada4726da449abb40d9dc5c1ea4d9a465e1409c101a6338759c6e5efcf9ab70`),
+kernel `e56ab138…`.
+
 ## Related
 
 * [`docs/emmc-test-log.md`](docs/emmc-test-log.md) — irq50–irq94 eMMC/USB bring-up test table.

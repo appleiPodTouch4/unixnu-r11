@@ -428,9 +428,15 @@ if [ "$OWNER_DATA_MOUNT" != 0 ] && [ "$OWNER_DATA_MOUNT" != 1 ]; then
   echo 'XNU_OWNER_DATA_MOUNT must be 0 or 1' >&2
   exit 1
 fi
+# Bring-up (r11): the scratch Data mount is independent of the owner boot
+# manifest chain. The chain below it (CACHE_MOUNT -> ROOT_TRUST -> ROOT_AUDIT ->
+# VERIFIED_ROOT_PROBE) takes over the root mount and ROOT_TRUST needs the
+# VirtualBlock transport, so requiring it here replaced the working
+# qcom_emmc/SHNGROOT root with one that never mounted ("root=0 procs=0"), which
+# is why the Data step stopped running at all. kern_exec.c mounts Data on its
+# own; see patches/xnu/zzzz-data-mount-standalone.patch.
 if [ "$OWNER_DATA_MOUNT" = 1 ] && [ "$OWNER_BOOT_MANIFEST" != 1 ]; then
-  echo 'Scratch Data requires authenticated original OS/owner metadata startup' >&2
-  exit 1
+  printf 'note: scratch Data mount without the owner boot manifest chain\n' >&2
 fi
 OWNER_DATA_HEADER=$ROOT/build/xnu/owner-data-volume.h
 python3 - "$OWNER_DATA_HEADER" "$OWNER_DATA_MOUNT" "$NATIVE_RAM_BLOCK" "${XNU_OWNER_DATA_VOLUME_UUID:-}" "${XNU_OWNER_CACHE_VOLUME_UUID:-}" <<'PY_DATA_UUID'
@@ -588,6 +594,13 @@ if [ "${XNU_SOURCE_CORECRYPTO14:-0}" = 1 ] && [ "$BOOTSTRAP" = 0 ]; then
   test -f "$CRYPTO_ARCHIVE"
   KERNEL_EXTRA_ARCHIVES="-L$KERNEL_SDKROOT/usr/local/lib/kernel -lfirehose_kernel $CRYPTO_ARCHIVE"
   KERNEL_ARCHIVE_DEPENDENCIES=$CRYPTO_ARCHIVE
+  # The eMMC APFS block device: IOStorageFamily + IOBlockStorageDriver publish the
+  # container as an IOMedia so apfs can claim it (apfs never mounts a raw container).
+  R11_BLOCK_ARCHIVE=$ROOT/build/r11-block/libWayneBlock.a
+  if [ -f "$R11_BLOCK_ARCHIVE" ]; then
+    KERNEL_EXTRA_ARCHIVES="$KERNEL_EXTRA_ARCHIVES -Wl,-force_load,$R11_BLOCK_ARCHIVE"
+    KERNEL_ARCHIVE_DEPENDENCIES="$KERNEL_ARCHIVE_DEPENDENCIES $R11_BLOCK_ARCHIVE"
+  fi
   if [ "$ADRENO_FIRMWARE_PROBE" = 1 ]; then
     ADRENO_PROBE_ARCHIVE=$ROOT/build/adreno-firmware-probe/libAdrenoFirmwareProbe.a
     test -f "$ADRENO_PROBE_ARCHIVE"

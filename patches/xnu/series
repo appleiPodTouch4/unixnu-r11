@@ -242,3 +242,6 @@ zzz-emmc-rootauth2.patch
 
 # Standard userdata: skip the SHNGROOT manifest before the OS APFS window.
 zzz-emmc-shngroot.patch
+
+# Scratch Data mount without the owner manifest chain, and its panel probes.
+zzzz-data-mount-standalone.patch

@@ -42,11 +42,15 @@ CONFIG_XNU_DT_PANIC_REGION=y
 # boot-arg-gated diagnostic ("offline-zone-pgz-case=N"), so nothing boots
 # differently without it; port it onto the 8796 validators before re-enabling.
 CONFIG_XNU_ZONE_PGZ_ALIGNMENT_PROBE=n
-# The owner mount chain is gated: DATA_MOUNT needs BOOT_MANIFEST, which needs
-# CACHE_STARTUP, which needs CACHE_MOUNT, which needs ROOT_TRUST, which needs
-# ROOT_AUDIT, which needs VERIFIED_ROOT_PROBE -- and that last one needs the
-# signed policy and a block driver. First bring-up mounts the mockfs root, so
-# the whole chain stays off; turn it on with the storage driver.
-CONFIG_XNU_OWNER_DATA_MOUNT=n
+# Scratch Data (/private/var) from the loader's Data seed: the payload carries
+# Payloads/scratch-data.img, the firmware records its range in
+# /chosen/memory-map/RAMDisk, kern_exec.c hands that range to the md driver and
+# mounts APFS from /dev/md0. Deliberately NOT the owner mount chain: that chain
+# (BOOT_MANIFEST -> CACHE_STARTUP -> CACHE_MOUNT -> ROOT_TRUST -> ROOT_AUDIT)
+# takes over the root mount and ROOT_TRUST additionally needs the VirtualBlock
+# transport, so enabling it to reach the Data code replaced the working eMMC
+# root with one that never mounted ("root=0 procs=0"). The Data step is a
+# bring-up observation: a refusal is recorded on the panel and the boot goes on.
+CONFIG_XNU_OWNER_DATA_MOUNT=y
 CONFIG_XNU_OWNER_UNION_SYSTEMOS=n
 CONFIG_XNU_EXTRA_LD_ARCHIVES=""
