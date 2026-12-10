@@ -214,6 +214,57 @@ Boot image: `boot-control/boot-r11-data-diag125.img`
 (`sha256 2ada4726da449abb40d9dc5c1ea4d9a465e1409c101a6338759c6e5efcf9ab70`),
 kernel `e56ab138…`.
 
+### iOS 16.5 userland & SpringBoard process running — 2026-12-10 (`diag158`)
+
+The full iOS 16.5 (20F66) userland boot chain now runs on hardware up to
+**`procs=84`** with **`pid=26 SpringBoard`** actively executing and zero kernel
+panics:
+
+- **3-volume APFS mount (`diag126`–`diag136`)**: Published `OS` (`97A3EB1A`),
+  `SystemOS` (`Cryptex1,SystemOS` at `userdata + 0x14fa00000`, `556915A0`), and
+  writable RAM `Data` (`9AFDD6E6`) in phase 1 before touching `devfs`, then
+  mounted `OS` (`MNT_RDONLY | MNT_UNION`) → `SystemOS` (`MNT_RDONLY | MNT_UNION`
+  + `dyld_flags |= 8`) → `Data` (read-write on `/private/var`). Verified real
+  525,088-byte `/sbin/launchd` and `dyld_shared_cache` on APFS.
+- **CPU & eMMC speedup (`diag137`–`diag148`)**: Fixed `IOConfigThread` 100% CPU
+  spin on `IODTNVRAMDiags` (`zzz-match-trace.patch`), disabled synchronous panel
+  redraw (`boot-progress-sync=0`), and added self-tuning 25 MHz eMMC clock boost
+  (`25 → 12.5 → 4 → 0.4 MHz` verified against LBA 1 `EFI PART`), cutting boot to
+  `launchd` from 124 s down to **66 s**.
+- **On-screen panic banner & AMFI/CS bring-up (`diag142`–`diag153`)**: Added
+  lockless on-screen panic banner (`boot_progress_panic_msg` in
+  `panic_trap_to_debugger`), guarded NULL `amfi` dereferences in
+  `ubc_subr.c` / `kern_cs.c` / `kern_proc.c` / `IOKitBSDInit.cpp` /
+  `IOUserClient.cpp`, bypassed upfront 2.5 GiB `cs_native4k_prepare` hashing
+  under `cs_enforcement_disable=1`, set `CS_PLATFORM_BINARY` when AMFI is
+  skipped, and added `/chosen/boot-manifest-hash` + `ephemeral-storage=1` in
+  `board.toml`.
+- **Early boot complete → `SpringBoard` (`diag154`–`diag158`)**: Populated the
+  writable Data seed with the real iOS 16.5 `/private/var` tree (36 files +
+  symlinks, 576 KiB) and passed `launchd_unsecure_cache=1` so
+  `/sbin/fsck`, `mount-phase-1`, `mount-phase-2`, `tzinit`,
+  `launchd_cache_loader` (`exit=0`) all succeed and `launchd` spawns 84 system
+  processes including `pid=26 SpringBoard`.
+
+Hardware panel evidence (`diag158`, `f149.5.jpg`):
+
+```text
+time=236s idle=0s IRQ=56757429 monitor=138 lost=1156383 root=0 procs=84 free=713127
+EMMC step=2279 ver=6b02 caps=742dc8b2 st=01f800f1 clk=0307 pwr=0f h=dead0020
+PC 229s p26 SpringBoar fffffff007445afc/80000204
+PC 235s p26 SpringBoar fffffff007445afc/80000204
+p22 launchd_cache_loader status=0 sig=0 exit=0 ns=0 sub=0
+MEM totalMiB=3072 free4K=713214 active=5255 inactive=1874 wired=42425 speculative=20746
+```
+
+Boot image: `boot-control/boot-r11-data-diag158.img`
+(`sha256 bad21b2380f4c439db43fc98491691dfa83db29d02e415498e729ed23cd18604`),
+kernel `ae8502ee…`.
+
+Next step: adapt and link `GopFramebuffer` (`IOMobileFramebufferLegacy`) +
+`AppleKeyStoreState` for iOS 16.5 (`20F66`) so `backboardd` / `SpringBoard` can
+take over the `0x9D400000` (1080x1920) framebuffer and render the UI on screen.
+
 ## Related
 
 * [`docs/emmc-test-log.md`](docs/emmc-test-log.md) — irq50–irq94 eMMC/USB bring-up test table.

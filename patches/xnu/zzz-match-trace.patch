@@ -457,7 +457,7 @@ diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
  }
  
  /*
-@@ -5241,12 +5395,32 @@
+@@ -5241,12 +5395,37 @@
  	bool                reRegistered = true;
  	bool                didRegister;
  	OSArray *           notifiers[2] = {NULL};
@@ -471,6 +471,11 @@ diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
 +		{
 +			static unsigned r11_svc_seen = 0;
 +			const char *r11_sn = getName();
++			if (r11_sn && !strcmp(r11_sn, "IODTNVRAMDiags")) {
++				lockForArbitration();
++				keepGuessing = false;
++				break;
++			}
 +			char r11_b[64];
 +			snprintf(r11_b, sizeof(r11_b), "svc %u %.26s", ++r11_svc_seen,
 +			    r11_sn ? r11_sn : "?");

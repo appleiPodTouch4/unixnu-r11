@@ -245,3 +245,7 @@ zzz-emmc-shngroot.patch
 
 # Scratch Data mount without the owner manifest chain, and its panel probes.
 zzzz-data-mount-standalone.patch
+
+# Guard NULL amfi pointer in ubc_cs_blob_add / kern_cs / kern_proc when AMFI is skipped.
+zzz-amfi-null-guard.patch
+

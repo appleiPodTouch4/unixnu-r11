@@ -110,12 +110,12 @@ void boot_progress_critical_exit(int pid, char *out, unsigned long capacity) {
   for(unsigned i=0;message[i];++i)if((unsigned char)message[i]<32 || (unsigned char)message[i]>126)message[i]='?';
  }
  snprintf(out+used,capacity-used,
-  "\nEL0 %.31s PC=%llx LR=%llx SP=%llx FP=%llx ESR=%llx cache+=%llx"
+  "\nEL0 %.31s PC=%llx LR=%llx SP=%llx FP=%llx ESR=%llx FAR=%llx cache+=%llx"
   "\nINSN=%x err=%d x0=%llx x1=%llx x2=%llx x3=%llx"
   "\nx19=%llx x20=%llx x21=%llx x22=%llx x23=%llx"
   "\nframes=%u %llx/%llx %llx/%llx %llx/%llx"
   "\nx0str err=%d %.160s\nimage0=%llx err=%d %.80s",
-  f.name,f.pc,f.lr,f.sp,f.fp,f.esr,f.slide,instruction,instruction_error,
+  f.name,f.pc,f.lr,f.sp,f.fp,f.esr,f.far,f.slide,instruction,instruction_error,
   f.x[0],f.x[1],f.x[2],f.x[3],f.x[19],f.x[20],f.x[21],f.x[22],f.x[23],
   depth,frames[0],frames[1],frames[2],frames[3],frames[4],frames[5],message_error,message,image.imageLoadAddress,image_error,image_path);
 }

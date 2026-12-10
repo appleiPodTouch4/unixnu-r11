@@ -239,6 +239,32 @@ extern volatile unsigned int qcom_emmc_c6_bw __attribute__((weak_import));
 // The panic screen (scripts/xnu-panic-screen.c) also copies the formatted panic message here (first panic only, NUL-terminated):
 // a panic on a secondary core parks just that core, the next swap paints over the panic screen, and the live banner keeps the text.
 char boot_progress_panic_text[256];
+void boot_progress_panic_msg(const char *msg, unsigned long caller) {
+  if (!display.bound || !display.frame) return;
+  if (!msg) msg = "(null)";
+  if (!boot_progress_panic_text[0]) {
+    strlcpy(boot_progress_panic_text, msg, sizeof(boot_progress_panic_text));
+  }
+  char b[BP_COLS];
+  snprintf(b, sizeof(b), "PANIC lr=%016lx", caller);
+  bp_line_bg(&display, 18, b, 0xffffffff, 0xffaa0000);
+  size_t len = strlen(msg);
+  for (unsigned r = 0; r < 3; ++r) {
+    size_t off = (size_t)r * 80u;
+    if (off >= len) break;
+    snprintf(b, sizeof(b), "%.80s", msg + off);
+    bp_line_bg(&display, 19 + r, b, 0xffffffff, 0xff880000);
+  }
+  if (exit_records.reason[0]) {
+    size_t rlen = strlen(exit_records.reason);
+    for (unsigned r = 0; r < 4; ++r) {
+      size_t off = (size_t)r * 80u;
+      if (off >= rlen) break;
+      snprintf(b, sizeof(b), "%.80s", exit_records.reason + off);
+      bp_line_bg(&display, 22 + r, b, 0xffffff80, 0xff552200);
+    }
+  }
+}
 _Static_assert(offsetof(struct bp_panic_info,height)==offsetof(struct vc_info,v_height),"panic height ABI");
 _Static_assert(offsetof(struct bp_panic_info,width)==offsetof(struct vc_info,v_width),"panic width ABI");
 _Static_assert(offsetof(struct bp_panic_info,depth)==offsetof(struct vc_info,v_depth),"panic depth ABI");
@@ -1324,12 +1350,17 @@ void boot_progress_stage(const char *text) {
   sync_paint();
 }
 void boot_progress_process_stage(int pid,const char *name,const char *text) {
-  if(!enabled || !take())return;
+  if(!enabled)return;
+  if(pid==1 && !ml_at_interrupt_context()) {
+    while(!take()) __asm__ volatile("yield");
+  } else if(!take()) {
+    return;
+  }
   char stamped[BP_COLS];unsigned now=seconds();
   if(!strncmp(text,"exec process signature",22))census_note(name,0);
   snprintf(stamped,sizeof(stamped),"target pid=%d %.24s %.70s",pid,name,text);
   bp_stage(&state,stamped,now);
-  if(!started && !state.frozen)draw(now);
+  if((!started || pid==1) && !state.frozen)draw(now);
   release();
   sync_paint();
 }
@@ -1350,6 +1381,11 @@ void boot_progress_exit(int pid,const char *name,int status,unsigned ns,uint64_t
     if(&boot_progress_throw_text && boot_progress_throw_text[0])strlcpy(exit_records.thrown,boot_progress_throw_text,sizeof(exit_records.thrown));
   }
   __atomic_store_n(&exit_lock,0,__ATOMIC_RELEASE);
+  if(pid==1 && !state.frozen && !ml_at_interrupt_context()) {
+    while(!take()) __asm__ volatile("yield");
+    draw(seconds());
+    release();
+  }
 }
 // The log's [spawn] section (BootLog.c): the throw site of the last uncaught exception, then the census as name starts/exits@second of the first
 // start, three to a row.

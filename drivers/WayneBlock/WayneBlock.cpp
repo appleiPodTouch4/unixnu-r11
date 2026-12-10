@@ -214,6 +214,8 @@ static WayneApfsContainerJob gApfsContainerJob = {0u, nullptr, nullptr};
 static thread_call_t gApfsContainerCall = nullptr;
 static WayneApfsContainerJob gRamApfsJob = {0u, nullptr, nullptr};
 static thread_call_t gRamApfsCall = nullptr;
+static WayneApfsContainerJob gSysOsApfsJob = {0u, nullptr, nullptr};
+static thread_call_t gSysOsApfsCall = nullptr;
 
 /* AppleAPFSContainer::probe may synchronously wait for APFS I/O and matching. Keep that work
  * off the bsd_init thread so the root-volume wait can continue while the container is built. */
@@ -222,6 +224,8 @@ extern "C" void r11_report_media_row (const char *text);
 static volatile int gApfsContainerDone = 0;
 static volatile int gRamApfsDone = 0;
 static IOService *gRamApfsContainer = nullptr;
+static volatile int gSysOsApfsDone = 0;
+static IOService *gSysOsApfsContainer = nullptr;
 
 static void runApfsContainerProbe (uint32_t providerIndex, IOService *scheme, IOService *apfsMedia)
 {
@@ -350,6 +354,9 @@ static void runApfsContainerProbe (uint32_t providerIndex, IOService *scheme, IO
   if (providerIndex == 2u) {
     gRamApfsContainer = container;
     gRamApfsDone = 1;
+  } else if (providerIndex == 3u) {
+    gSysOsApfsContainer = container;
+    gSysOsApfsDone = 1;
   } else {
     gApfsContainerDone = 1;
   }
@@ -510,6 +517,7 @@ struct DeviceWindow {
 };
 
 static DeviceWindow gWindow = {nullptr, 0, 0};
+static DeviceWindow gSysOsWindow = {nullptr, 0, 0};
 static const void *gRamDevice = nullptr;
 static uint8_t *gRamBase = nullptr;
 static uint32_t gRamSectors = 0u;
@@ -523,7 +531,9 @@ static void registerWindow (const void *device, uint32_t first, uint32_t sectors
 
 static const DeviceWindow *windowFor (const void *device)
 {
-  return (gWindow.device == device) ? &gWindow : nullptr;
+  if (gWindow.device == device) return &gWindow;
+  if (gSysOsWindow.device == device) return &gSysOsWindow;
+  return nullptr;
 }
 
 static uint32_t mediaSectors (const WayneBlockDevice *device)
@@ -1884,7 +1894,12 @@ extern "C" void wayne_block_late_probe (void)
     return;
   }
   markStage (61u);                                     /* 61: the key exists */
-  OSObject *name = gWholeMedia->getProperty (gIOBSDNameKey);
+  OSObject *name = nullptr;
+  for (uint32_t w = 0u; w < 40u; w++) {
+    name = gWholeMedia->getProperty (gIOBSDNameKey);
+    if (name) break;
+    IOSleep (100);
+  }
   if (!name) {
     IOLog ("[wayne-late] no BSD name on the media yet\n");
     return;
@@ -1950,15 +1965,16 @@ extern "C" int r11_wait_apfs_volume (char *outPath, unsigned cap, dev_t *outDev)
         const char *bn = bsd ? bsd->getCStringNoCopy () : nullptr;
         if (!bn || strncmp (bn, "disk", 4u) != 0) continue;
         if (bn[4] < '2' || bn[4] > '9' || !strchr (bn + 5, 's')) continue;
+        OSSharedPtr<OSObject> uuidObj = m->copyProperty ("UUID");
+        OSString *uuid = OSDynamicCast (OSString, uuidObj.get ());
+        const char *u = uuid ? uuid->getCStringNoCopy () : "?";
+        if (strncmp (u, "97A3EB1A", 8u) != 0 && strncmp (u, "97a3eb1a", 8u) != 0) continue;
         OSSharedPtr<OSObject> majObj = m->copyProperty ("BSD Major");
         OSSharedPtr<OSObject> minObj = m->copyProperty ("BSD Minor");
         OSNumber *maj = OSDynamicCast (OSNumber, majObj.get ());
         OSNumber *min = OSDynamicCast (OSNumber, minObj.get ());
         snprintf (outPath, cap, "/dev/%s", bn);
         {
-          OSSharedPtr<OSObject> uuidObj = m->copyProperty ("UUID");
-          OSString *uuid = OSDynamicCast (OSString, uuidObj.get ());
-          const char *u = uuid ? uuid->getCStringNoCopy () : "?";
           const char *nm = m->getName () ? m->getName () : "?";
           snprintf (r11_vol_info, sizeof (r11_vol_info), "%.14s/%.8s", nm, u);
         }
@@ -2115,6 +2131,191 @@ extern "C" int r11_publish_ram_data (uint64_t vaddr, uint64_t bytes,
       }
     }
   }
+  return 0;
+}
+
+extern "C" char r11_sysos_info[64];
+char r11_sysos_info[64];
+
+extern "C" int r11_publish_sysos (char *outPath, unsigned cap, dev_t *outDev)
+{
+  if (!outPath || cap < 16u) {
+    snprintf (r11_sysos_info, sizeof (r11_sysos_info), "sys:badarg");
+    return 0;
+  }
+  outPath[0] = 0;
+  const uint32_t osFirst = wayne_emmc_window_first ();
+  if (osFirst < 0x800u) {
+    snprintf (r11_sysos_info, sizeof (r11_sysos_info), "sys:noos");
+    return 0;
+  }
+  const uint32_t udFirst = (osFirst - 0x800u) & ~0x7ffu;
+  uint8_t hdr[512];
+  uint32_t sysFirst = 0u, sysSectors = 0u;
+  if (wayne_emmc_read (udFirst, 1u, hdr) && memcmp (hdr, "SHNGROOT", 8u) == 0) {
+    uint32_t wcount = 0;
+    memcpy (&wcount, hdr + 12, 4u);
+    if (wcount > 3u) wcount = 3u;
+    for (uint32_t i = 0u; i < wcount; i++) {
+      const uint8_t *w = hdr + 24u + i * 128u;
+      if (strncmp (reinterpret_cast<const char *> (w), "SystemOS", 8u) == 0) {
+        uint64_t offBytes = 0, szBytes = 0;
+        memcpy (&offBytes, w + 32u, 8u);
+        memcpy (&szBytes, w + 40u, 8u);
+        sysFirst = udFirst + static_cast<uint32_t> (offBytes / kBlockBytes);
+        sysSectors = static_cast<uint32_t> (szBytes / kBlockBytes);
+        break;
+      }
+    }
+  }
+  if (!sysFirst || !sysSectors) {
+    sysFirst = udFirst + 0xa7d000u;
+    sysSectors = 5324800u;
+  }
+  uint8_t sb[512];
+  if (!wayne_emmc_read (sysFirst, 1u, sb)) {
+    snprintf (r11_sysos_info, sizeof (r11_sysos_info), "sys:rderr@%x", sysFirst);
+    return 0;
+  }
+  if (memcmp (sb + 0x20, "NXSB", 4u) != 0) {
+    /* Check if SystemOS has a GPT header (e.g. partition at +0x22 or +0x28) */
+    uint32_t foundOff = 0u;
+    static const uint32_t kTryOffs[] = { 0x22u, 0x28u, 0x40u, 0x80u, 0x800u };
+    for (uint32_t k = 0u; k < 5u; k++) {
+      uint8_t sb2[512];
+      if (wayne_emmc_read (sysFirst + kTryOffs[k], 1u, sb2) &&
+          memcmp (sb2 + 0x20, "NXSB", 4u) == 0) {
+        foundOff = kTryOffs[k];
+        break;
+      }
+    }
+    if (!foundOff) {
+      uint32_t m0 = 0, m20 = 0;
+      memcpy (&m0, sb, 4u);
+      memcpy (&m20, sb + 0x20, 4u);
+      snprintf (r11_sysos_info, sizeof (r11_sysos_info), "nonxsb@%x:%08x/%08x", sysFirst, m0, m20);
+      return 0;
+    }
+    sysFirst += foundOff;
+    if (sysSectors > foundOff) sysSectors -= foundOff;
+  }
+  IOPlatformExpert *platform = IOService::getPlatform ();
+  WayneBlockDevice *dev = new WayneBlockDevice;
+  if (!platform || !dev || !dev->init (nullptr)) {
+    snprintf (r11_sysos_info, sizeof (r11_sysos_info), "sys:devinit");
+    return 0;
+  }
+  gSysOsWindow.device = dev;
+  gSysOsWindow.first = sysFirst;
+  gSysOsWindow.sectors = sysSectors;
+  if (!dev->attach (platform) || !dev->start (platform)) {
+    snprintf (r11_sysos_info, sizeof (r11_sysos_info), "sys:devstart");
+    return 0;
+  }
+  const OSMetaClass *driverMeta = lookupMetaClass ("IOBlockStorageDriver");
+  IOService *driver = driverMeta ? static_cast<IOService *> (driverMeta->alloc ()) : nullptr;
+  if (!driver || !driver->init (nullptr) || !driver->attach (dev) || !driver->start (dev)) {
+    snprintf (r11_sysos_info, sizeof (r11_sysos_info), "sys:drvstart");
+    return 0;
+  }
+  IORegistryEntry *mediaEntry = driver->getChildEntry (gIOServicePlane);
+  IOMedia *sysMedia = mediaEntry ? static_cast<IOMedia *> (mediaEntry->metaCast ("IOMedia")) : nullptr;
+  if (!sysMedia) {
+    snprintf (r11_sysos_info, sizeof (r11_sysos_info), "sys:nomedia");
+    return 0;
+  }
+  OSSharedPtr<OSString> hint = OSString::withCString (kApfsContentHint);
+  if (hint) {
+    sysMedia->setProperty (kContentHintKey, hint.get ());
+  }
+  sysMedia->registerService ();
+  IOSleep (100);
+
+  const OSMetaClass *schemeMeta = lookupMetaClass ("AppleAPFSContainerScheme");
+  IOService *scheme = schemeMeta ? static_cast<IOService *> (schemeMeta->alloc ()) : nullptr;
+  OSSharedPtr<OSDictionary> props = OSDictionary::withCapacity (5u);
+  OSSharedPtr<OSNumber> scoreNum = OSNumber::withNumber (kApfsSchemeProbeScore, 32);
+  const bool propsOk = scheme && props && scoreNum &&
+      setDictionaryString (props.get (), "IOClass", "AppleAPFSContainerScheme") &&
+      setDictionaryString (props.get (), "IOMatchCategory", "IOStorage") &&
+      setDictionaryString (props.get (), "CFBundleIdentifier", "com.apple.filesystems.apfs") &&
+      setDictionaryString (props.get (), "IOProviderClass", "IOMedia") &&
+      props->setObject ("IOProbeScore", scoreNum.get ());
+  SInt32 score = static_cast<SInt32> (kApfsSchemeProbeScore);
+  if (!propsOk || !scheme->init (props.get ()) || !scheme->attach (sysMedia) ||
+      !scheme->probe (sysMedia, &score) || !scheme->start (sysMedia)) {
+    snprintf (r11_sysos_info, sizeof (r11_sysos_info), "sys:scheme0");
+    return 0;
+  }
+  scheme->registerService ();
+  IOSleep (100);
+  OSSharedPtr<OSIterator> ch = scheme->getChildIterator (gIOServicePlane);
+  IOService *apfsMedia = ch ? OSDynamicCast (IOService, ch->getNextObject ()) : nullptr;
+  if (!apfsMedia) {
+    snprintf (r11_sysos_info, sizeof (r11_sysos_info), "sys:noapfsM");
+    return 0;
+  }
+  gSysOsApfsDone = 0;
+  gSysOsApfsContainer = nullptr;
+  gSysOsApfsJob.providerIndex = 3u;
+  gSysOsApfsJob.scheme = scheme;
+  gSysOsApfsJob.media = apfsMedia;
+  scheme->retain ();
+  apfsMedia->retain ();
+  if (!gSysOsApfsCall) {
+    gSysOsApfsCall = thread_call_allocate_with_options (
+        wayneApfsContainerCall, &gSysOsApfsJob,
+        THREAD_CALL_PRIORITY_HIGH, THREAD_CALL_OPTIONS_ONCE);
+  }
+  if (!gSysOsApfsCall || thread_call_enter (gSysOsApfsCall)) {
+    snprintf (r11_sysos_info, sizeof (r11_sysos_info), "sys:nothd");
+    return 0;
+  }
+  for (uint32_t i = 0u; i < 150u && !gSysOsApfsDone; i++) {
+    IOSleep (200);
+  }
+  if (!gSysOsApfsDone || !gSysOsApfsContainer) {
+    snprintf (r11_sysos_info, sizeof (r11_sysos_info), "sys:ctimeo");
+    return 0;
+  }
+  for (uint32_t attempt = 0u; attempt < 50u; attempt++) {
+    OSSharedPtr<OSDictionary> matching = IOService::serviceMatching ("IOMedia");
+    OSSharedPtr<OSIterator> vit = matching ? IOService::getMatchingServices (matching.get ()) : nullptr;
+    if (vit) {
+      while (OSObject *obj = vit->getNextObject ()) {
+        IOService *v = OSDynamicCast (IOService, obj);
+        if (!v || v == sysMedia || v == apfsMedia || v == gWholeMedia) continue;
+        OSSharedPtr<OSObject> bsdObj = v->copyProperty ("BSD Name");
+        OSString *bsd = OSDynamicCast (OSString, bsdObj.get ());
+        const char *bn = bsd ? bsd->getCStringNoCopy () : nullptr;
+        if (!bn || strncmp (bn, "disk", 4u) != 0) continue;
+        if (bn[4] < '2' || bn[4] > '9' || !strchr (bn + 5, 's')) continue;
+        OSSharedPtr<OSObject> ctObj = v->copyProperty ("Content");
+        OSString *ct = OSDynamicCast (OSString, ctObj.get ());
+        const char *cts = ct ? ct->getCStringNoCopy () : nullptr;
+        if (cts && (strncmp (cts, "EF57347C", 8u) == 0 || strcmp (cts, "Apple_APFS") == 0)) continue;
+        OSSharedPtr<OSObject> uuidObj = v->copyProperty ("UUID");
+        OSString *uuid = OSDynamicCast (OSString, uuidObj.get ());
+        const char *u = uuid ? uuid->getCStringNoCopy () : "?";
+        if (strncmp (u, "97A3EB1A", 8u) == 0 || strncmp (u, "97a3eb1a", 8u) == 0) continue;
+        if (strncmp (u, "9AFDD6E6", 8u) == 0 || strncmp (u, "9afdd6e6", 8u) == 0) continue;
+        const char *nm = v->getName () ? v->getName () : "?";
+        if (strcmp (nm, "Data") == 0 || strcmp (nm, "OwnerData") == 0) continue;
+        OSSharedPtr<OSObject> majObj = v->copyProperty ("BSD Major");
+        OSSharedPtr<OSObject> minObj = v->copyProperty ("BSD Minor");
+        OSNumber *maj = OSDynamicCast (OSNumber, majObj.get ());
+        OSNumber *min = OSDynamicCast (OSNumber, minObj.get ());
+        snprintf (outPath, cap, "/dev/%s", bn);
+        snprintf (r11_sysos_info, sizeof (r11_sysos_info), "%.14s/%.8s", nm, u);
+        if (outDev && maj && min) {
+          *outDev = static_cast<dev_t> ((maj->unsigned32BitValue () << 24) | (min->unsigned32BitValue () & 0xffffffu));
+        }
+        return 1;
+      }
+    }
+    IOSleep (100);
+  }
+  snprintf (r11_sysos_info, sizeof (r11_sysos_info), "sys:novol");
   return 0;
 }
 

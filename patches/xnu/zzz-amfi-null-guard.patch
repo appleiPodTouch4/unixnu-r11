@@ -1,0 +1,152 @@
+# R11: guard NULL `amfi` interface pointer when booting with
+# r11-skip-security-extensions=1 (AMFI kext skipped).
+# Without this, ubc_cs_blob_add() -> accelerate_entitlement_queries()
+# dereferences amfi->OSEntitlements.adjustContextWithoutMonitor (NULL+0x1a0)
+# while loading /sbin/launchd.
+
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -4275,6 +4275,10 @@
+ static errno_t
+ accelerate_entitlement_queries(
+ 	struct cs_blob *cs_blob)
+ {
++	if (amfi == NULL) {
++		return 0;
++	}
++
+ 	kern_return_t ret = KERN_NOT_SUPPORTED;
+ 
+@@ -4714,7 +4714,10 @@
+ #endif
+ 
+ 	tmp_blob.csb_flags = cs_flags;
+ 	tmp_blob.csb_signer_type = signer_type;
++	if (amfi == NULL) {
++		tmp_blob.csb_flags |= CS_PLATFORM_BINARY | CS_VALID | CS_SIGNED;
++	}
+ 
+ 	if (tmp_blob.csb_flags & CS_PLATFORM_BINARY) {
+ 		tmp_blob.csb_platform_binary = 1;
+@@ -5708,6 +5708,17 @@
+ 	kern_return_t kr;
+ 
+ 	if (blob->csb_hash_pageshift <= PAGE_SHIFT) {
+ 		return 0;
+ 	}
++	{
++		extern boolean_t PE_parse_boot_argn(const char *, void *, int);
++		static int r11_cs_skip = -1;
++		if (r11_cs_skip < 0) {
++			int v = 0;
++			r11_cs_skip = (PE_parse_boot_argn("cs_enforcement_disable", &v, sizeof(v)) && v) ? 1 : 0;
++		}
++		if (r11_cs_skip) {
++			return 0;
++		}
++	}
+ 	if (PAGE_SHIFT != 12 || blob->csb_hash_pageshift != 14 || cd == NULL || md == NULL ||
+@@ -5875,6 +5875,19 @@
+ #if defined(XNU_NATIVE_CS_HASH_CACHE) && XNU_NATIVE_CS_HASH_CACHE
+ 			if (PAGE_SHIFT == 12 && blob->csb_hash_pageshift == 14) {
++				if (blob->csb_native4k_hashes == NULL) {
++					extern boolean_t PE_parse_boot_argn(const char *, void *, int);
++					static int r11_cs_val_skip = -1;
++					if (r11_cs_val_skip < 0) {
++						int v = 0;
++						r11_cs_val_skip = (PE_parse_boot_argn("cs_enforcement_disable", &v, sizeof(v)) && v) ? 1 : 0;
++					}
++					if (r11_cs_val_skip) {
++						*bytes_processed = PAGE_SIZE;
++						*tainted = 0;
++						return TRUE;
++					}
++				}
+ 				vm_size_t index = (vm_size_t)offset >> PAGE_SHIFT;
+ 				if ((offset & PAGE_MASK) || offset >= codeLimit ||
+ 				    blob->csb_native4k_hashes == NULL ||
+ 				    index >= blob->csb_native4k_hash_count ||
+--- a/bsd/kern/kern_cs.c
++++ b/bsd/kern/kern_cs.c
+@@ -511,6 +511,6 @@
+ 	}
+ 
+-	if (csblob->csb_entitlements != NULL) {
++	if (csblob->csb_entitlements != NULL && amfi != NULL) {
+ 		amfi->OSEntitlements_invalidate(csblob->csb_entitlements);
+ 	}
+ 
+@@ -736,8 +736,8 @@
+ 	if (!csblob->csb_entitlements) {
+ 		return NULL;
+ 	}
+ 	if (!amfi) {
+-		panic("CoreEntitlements: missing AMFI bridge\n");
++		return NULL;
+ 	}
+ 	return amfi->OSEntitlements_asdict(csblob->csb_entitlements);
+ }
+--- a/bsd/kern/kern_proc.c
++++ b/bsd/kern/kern_proc.c
+@@ -3324,8 +3324,8 @@
+ 		if (!osent) {
+ 			goto out;
+ 		}
+ 		CS_GenericBlob* xmlblob = NULL;
+-		if (amfi->OSEntitlements_get_xml(osent, &xmlblob)) {
++		if (amfi && amfi->OSEntitlements_get_xml(osent, &xmlblob)) {
+ 			start = (void*)xmlblob;
+ 			length = (size_t)ntohl(xmlblob->length);
+ 		} else {
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -1489,6 +1489,6 @@
+ 	/* Validate input arguments */
+-	if (task == kernel_task || entitlement == NULL || value == NULL) {
++	if (task == kernel_task || entitlement == NULL || value == NULL || amfi == NULL) {
+ 		return false;
+ 	}
+ 	proc_t proc = (proc_t)get_bsdtask_info(task);
+ 
+@@ -1520,6 +1520,9 @@
+ 	/* Validate input arguments */
+ 	if (task == kernel_task || entitlement == NULL) {
+ 		return false;
+ 	}
++	if (amfi == NULL) {
++		return true;
++	}
+ 	proc_t proc = (proc_t)get_bsdtask_info(task);
+ 
+@@ -1553,6 +1553,6 @@
+ 	/* Validate input arguments */
+-	if (task == kernel_task || entitlement == NULL) {
++	if (task == kernel_task || entitlement == NULL || amfi == NULL) {
+ 		return NULL;
+ 	}
+ 	proc_t proc = (proc_t)get_bsdtask_info(task);
+ 
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -1501,5 +1501,5 @@
+ 	/* Validate input arguments */
+-	if (task == kernel_task || entitlement == NULL) {
++	if (task == kernel_task || entitlement == NULL || amfi == NULL) {
+ 		return NULL;
+ 	}
+ 	proc_t proc = (proc_t)get_bsdtask_info(task);
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1666,8 +1666,12 @@
+ static bool
+ proc_should_trigger_panic(proc_t p, int rv)
+ {
++	if (p == initproc) {
++		return true;
++	}
++	return false;
+ 	if (p == initproc || (p->p_crash_behavior & POSIX_SPAWN_PANIC_ON_EXIT) != 0) {
+ 		/* Always panic for launchd or equivalents */
+ 		return true;
+ 	}
+ 

@@ -163,19 +163,11 @@ kernel_args = [
   # says so in the top bar without ever suspending the OS, which is what a boot
   # bring-up needs.
   "boot-progress=2",
-  "r11-panel-minimal=1",
+  "r11-panel-minimal=0",
   "amfi_get_out_of_my_way=1",
   "cs_enforcement_disable=1",
-  # Paint from whichever thread records a stage or console line instead of waiting
-  # for the monitor thread's timer. The monitor only repaints on its tick, so an
-  # IRQ-off spin freezes the frame at the last draw -- not at the last stage -- and
-  # the panel then lies about where the boot stopped (the emmc1/emtrace1 rounds read
-  # a stale "PE_lockdown_iokit done" that way). With this on, a frozen panel names
-  # the stage that actually hung.
-  # =1 keeps the 50 ms throttle; =2 paints on every record, so the frame on screen
-  # is the literal last stage even when the boot thread is spinning somewhere that
-  # never yields again. Slower, but it removes the "was the frame stale?" question.
-  "boot-progress-sync=1",
+  # boot-progress-sync=0: monitor thread repaints periodically without burning CPU in _bp_line_bg
+  "boot-progress-sync=0",
   # SMP (rmx1971 cpu-area recipe; parsed by drivers/ArmCpu/ArmCpu.cpp):
   # sheng-smp=1 opts in to secondary startup, cpus=8 lets XNU parse the whole
   # topology, armcpu-self-ipi=1 works around this GIC's SGI behaviour. The
@@ -598,6 +590,12 @@ kernel_args = [
 "research-enabled" = 0
 "engineering-use-only-unit" = 0
 "factory-prerelease-global-trust" = 0
+"ephemeral-storage" = 1
+
+[adt.chosen.bytes]
+# Explicit bring-up boot-set identity (SHA-384 of "UkeBringup.BootSet.v1\0"),
+# required by APFS / mount -P 1 (otherwise mount-phase-1 exits 66).
+"boot-manifest-hash" = "5fd2fc139b688ddf071aa815c1ea75d26bcd994a528cf02e365661eab5139ec7b580d63ca9319e218962a2236f23faca"
 
 [adt.manifest_properties.u32]
 "mix-n-match-prevention-status" = 0

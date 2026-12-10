@@ -177,16 +177,26 @@
  /*
   * Copyright (c) 2000-2020 Apple Inc. All rights reserved.
   *
-@@ -1343,7 +1344,9 @@
+@@ -1343,7 +1344,10 @@
  	/*
  	 * Actually load the image file we previously decided to load.
  	 */
 +	boot_progress_process_stage(proc_getpid(p),p->p_name,"exec load_machfile enter");
  	lret = load_machfile(imgp, mach_header, thread, &map, &load_result);
-+	boot_progress_process_stage(proc_getpid(p),p->p_name,"exec load_machfile returned");
++	{ char r11_lm[48]; snprintf(r11_lm, sizeof(r11_lm), "exec load_machfile ret=%d", (int)lret);
++	  boot_progress_process_stage(proc_getpid(p),p->p_name,r11_lm); }
  	if (lret != LOAD_SUCCESS) {
  		error = load_return_to_errno(lret);
  
+@@ -2045,6 +2049,8 @@
+ 	goto done;
+ 
+ badtoolate:
++	{ char r11_btl[64]; snprintf(r11_btl, sizeof(r11_btl), "exec badtoolate err=%d lret=%d", error, (int)lret);
++	  boot_progress_process_stage(proc_getpid(p), p->p_name, r11_btl); }
+ 	/* Don't allow child process to execute any instructions */
+ 	if (!spawn) {
+ 		{
 @@ -7380,6 +7383,7 @@
  void
  load_init_program(proc_t p)
@@ -337,3 +347,25 @@
  	if (p->p_crash_behavior != 0 || p == initproc) {
  		proc_handle_critical_exit(p, rv);
  	}
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -1075,6 +1075,19 @@
+ 
+ 	/* Turn off I/O tracing once we've panicked */
+ 	iotrace_disable();
++	{
++		extern void boot_progress_panic_msg(const char *, unsigned long);
++		char r11_pbuf[240];
++		if (panic_format_str && panic_args) {
++			va_list r11_va;
++			va_copy(r11_va, *panic_args);
++			vsnprintf(r11_pbuf, sizeof(r11_pbuf), panic_format_str, r11_va);
++			va_end(r11_va);
++		} else {
++			snprintf(r11_pbuf, sizeof(r11_pbuf), "%s", panic_format_str ? panic_format_str : "(null)");
++		}
++		boot_progress_panic_msg(r11_pbuf, panic_caller);
++	}
+ 
+ 	/* call machine-layer panic handler */
+ 	ml_panic_trap_to_debugger(panic_format_str, panic_args, reason, ctx, panic_options_mask, panic_caller);

@@ -348,7 +348,7 @@ index 02be5c6..f5e54e2 100644
  /* Root device for rd=emmcroot0. */
  int qcom_emmc_rootdev(dev_t *dev);
  
-@@ -2150,5 +2353,91 @@ qcom_emmc_rootdev(dev_t *dev)
+@@ -2150,5 +2353,111 @@ qcom_emmc_rootdev(dev_t *dev)
  	}
  	*dev = su.bdev;
  	qcom_emmc_blocks = su.nblocks;
@@ -403,16 +403,20 @@ index 02be5c6..f5e54e2 100644
 +		}
 +		if (!wait_deadline(deadline)) return 0x103;
 +	}
-+	for (w = 0; w < EMMC_BLOCK / 4; w++) {
++	{
 +		uint64_t bw = timeout_ns(20ull * NSEC_PER_MSEC);
 +		while (!(hc_rd(SDHCI_PRESENT_STATE) & SDHCI_BUF_READ_EN)) {
 +			if (!wait_deadline(bw)) { hc_wr8(SDHCI_SOFTWARE_RESET, 0x06u); return 0x104; }
 +		}
-+		((uint32_t *)buf)[w] = hc_rd(SDHCI_BUFFER);
++		uint32_t *dst = (uint32_t *)buf;
++		for (w = 0; w < EMMC_BLOCK / 4; w++) {
++			dst[w] = hc_rd(SDHCI_BUFFER);
++		}
 +	}
 +	{
-+		uint64_t tw = timeout_ns(20ull * NSEC_PER_MSEC);
++		uint64_t tw = timeout_ns(500ull * NSEC_PER_USEC);
 +		while (!(hc_rd(SDHCI_INT_STATUS) & SDHCI_INT_TX_COMPLETE)) {
++			if (!(hc_rd(SDHCI_PRESENT_STATE) & SDHCI_DATA_INHIBIT)) break;
 +			if (!wait_deadline(tw)) break;
 +		}
 +	}
@@ -424,8 +428,24 @@ index 02be5c6..f5e54e2 100644
 +int
 +qcom_emmc_read_blocks_locked(uint64_t lba, uint32_t count, uint8_t *buf)
 +{
++	static int r11_clk_boosted = 0;
 +	int err = 0;
 +	if (!qcom_emmc_early) lck_mtx_lock(&qcom_emmc_lock);
++	if (!r11_clk_boosted) {
++		r11_clk_boosted = 1;
++		static const uint32_t r11_rates[] = { 25000u, 12500u, 4000u, 400u };
++		uint8_t probe_blk[512];
++		for (unsigned ri = 0; ri < 4; ri++) {
++			emmc_clock_set_rate(r11_rates[ri]);
++			sirius_emmc_clock = hc_rd16(SDHCI_CLOCK_CONTROL);
++			if (r11_pio_read_one(1, probe_blk) == 0 &&
++			    memcmp(probe_blk, "EFI PART", 8) == 0) {
++				break;
++			}
++			hc_wr8(SDHCI_SOFTWARE_RESET, 0x06u);
++			delay(1000);
++		}
++	}
 +	while (count--) {
 +		for (int tries = 0; tries < 4; tries++) {
 +			err = r11_pio_read_one(lba, buf);
@@ -1054,7 +1074,7 @@ index bcbb026..d5029d9 100644
 +	return result;
 +}
 +
-+static void
++static __attribute__((unused)) void
 +native_owner_data_probe_rootdev(proc_t p, user_addr_t scratch)
 +{
 +	mount_t rootm = rootvnode ? rootvnode->v_mount : NULL;
@@ -1267,7 +1287,7 @@ index bcbb026..d5029d9 100644
  #endif
  	native_owner_data_seed_base = base;
  	native_owner_data_seed_size = size;
-@@ -7775,8 +8195,113 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+@@ -7775,8 +8195,178 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
  	    (error = copyout("/private/var", request.path, 13)) ||
  	    (error = copyout(device_path, spec, strlen(device_path) + 1)) ||
  	    (error = copyout(payload, request.data, sizeof(payload)))) goto done;
@@ -1324,22 +1344,87 @@ index bcbb026..d5029d9 100644
 +			probe = NULLVP;
 +		}
 +	}
++	int r11_os_err = -1, r11_sys_err = -1, r11_dsc_err = -1;
 +	{
++		extern void r11_block_late_probe(void);
++		extern int r11_wait_apfs_volume(char *out_path, unsigned cap, dev_t *out_dev);
 +		extern int r11_publish_ram_data(uint64_t vaddr, uint64_t bytes, char *out_path, unsigned cap, dev_t *out_dev);
++		extern int r11_publish_sysos(char *out_path, unsigned cap, dev_t *out_dev);
++		extern void commpage_update_dyld_flags(uint64_t);
++		extern uint64_t dyld_flags;
++		extern char r11_os_vol_path[48];
++		char sys_path[48] = {0};
 +		char vol_path[48] = {0};
-+		dev_t vol_dev = NODEV;
++		dev_t os_dev = NODEV, sys_dev = NODEV, vol_dev = NODEV;
 +		uint64_t ram_vaddr = 0;
 +		if (base >= gPhysBase && size <= gPhysSize && (base - gPhysBase) <= (gPhysSize - size)) {
 +			ram_vaddr = (uint64_t)(uintptr_t)ml_static_ptovirt(base);
 +		}
++		/* Phase 1: publish all three APFS volumes while devfs is untouched */
++		r11_block_late_probe();
++		(void)r11_wait_apfs_volume(r11_os_vol_path, sizeof(r11_os_vol_path), &os_dev);
 +		if (ram_vaddr && r11_publish_ram_data(ram_vaddr, size, vol_path, sizeof(vol_path), &vol_dev) && vol_path[0]) {
 +			strlcpy(device_path, vol_path, sizeof(device_path));
 +			strlcpy(native_owner_data_device_path, device_path, sizeof(native_owner_data_device_path));
 +			if (vol_dev != NODEV) device = vol_dev;
-+			(void)copyout(device_path, spec, strlen(device_path) + 1);
-+			native_owner_data_dev_error = vnode_lookup(device_path, 0, &probe, vfs_context_current());
-+			if (probe) { vnode_put(probe); probe = NULLVP; }
 +		}
++		(void)r11_publish_sysos(sys_path, sizeof(sys_path), &sys_dev);
++		/* Phase 2: mount OS -> SystemOS -> Data */
++		if (r11_os_vol_path[0]) {
++			uint8_t opay[0x150] = {0};
++			user64_addr_t ospec = scratch + 0x160;
++			uint64_t oflags = 0;
++			uint16_t omode = 1;
++			uint32_t oanon = 99;
++			int32_t ores = 0;
++			struct mount_args oreq = {.type = scratch + 0x100, .path = scratch + 0x120,
++			    .flags = MNT_RDONLY | MNT_UNION, .data = scratch + 0x200};
++			memcpy(opay, &ospec, sizeof(ospec));
++			memcpy(opay + 8, &oflags, sizeof(oflags));
++			memcpy(opay + 16, &omode, sizeof(omode));
++			memcpy(opay + 0x144, &oanon, sizeof(oanon));
++			memcpy(opay + 0x148, &oanon, sizeof(oanon));
++			if (!copyout("apfs", oreq.type, 5) &&
++			    !copyout("/", oreq.path, 2) &&
++			    !copyout(r11_os_vol_path, ospec, strlen(r11_os_vol_path) + 1) &&
++			    !copyout(opay, oreq.data, sizeof(opay))) {
++				r11_os_err = mount(p, &oreq, &ores);
++			}
++		}
++		if (sys_path[0]) {
++			uint8_t spay[0x150] = {0};
++			user64_addr_t sspec = scratch + 0x160;
++			uint64_t sflags = 0;
++			uint16_t smode = 1;
++			uint32_t sanon = 99;
++			int32_t sres = 0;
++			struct mount_args sreq = {.type = scratch + 0x100, .path = scratch + 0x120,
++			    .flags = MNT_RDONLY | MNT_UNION, .data = scratch + 0x200};
++			memcpy(spay, &sspec, sizeof(sspec));
++			memcpy(spay + 8, &sflags, sizeof(sflags));
++			memcpy(spay + 16, &smode, sizeof(smode));
++			memcpy(spay + 0x144, &sanon, sizeof(sanon));
++			memcpy(spay + 0x148, &sanon, sizeof(sanon));
++			if (!copyout("apfs", sreq.type, 5) &&
++			    !copyout("/", sreq.path, 2) &&
++			    !copyout(sys_path, sspec, strlen(sys_path) + 1) &&
++			    !copyout(spay, sreq.data, sizeof(spay))) {
++				r11_sys_err = mount(p, &sreq, &sres);
++			}
++			if (!r11_sys_err) {
++				dyld_flags |= UINT64_C(8);
++				commpage_update_dyld_flags(dyld_flags);
++				vnode_t dscvp = NULLVP;
++				r11_dsc_err = vnode_lookup("/System/Library/Caches/com.apple.dyld", 0, &dscvp, vfs_context_current());
++				if (dscvp) vnode_put(dscvp);
++			}
++		}
++		(void)copyout("apfs", request.type, 5);
++		(void)copyout("/private/var", request.path, 13);
++		(void)copyout(device_path, spec, strlen(device_path) + 1);
++		(void)copyout(payload, request.data, sizeof(payload));
++		native_owner_data_dev_error = vnode_lookup(device_path, 0, &probe, vfs_context_current());
++		if (probe) { vnode_put(probe); probe = NULLVP; }
 +	}
  	error = mount(p, &request, &result);
 +	int r11_e1 = error;
@@ -1381,15 +1466,36 @@ index bcbb026..d5029d9 100644
  	if (error) goto done;
  	native_owner_data_stage = 3;
  	error = vnode_lookup("/private/var", 0, &data_root, vfs_context_current());
-@@ -7795,6 +8294,7 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+@@ -7795,6 +8294,28 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
  done:
  	if (data_root) vnode_put(data_root);
  	native_owner_data_status = error;
-+	native_owner_data_probe_rootdev(p, scratch);
++	{
++		extern char qcom_emmc_part_row[512];
++		vnode_t lvp = NULLVP;
++		struct vnode_attr lva;
++		uint64_t lsz = 0;
++		const char *lfs = "?";
++		int le = vnode_lookup("/sbin/launchd", 0, &lvp, vfs_context_current());
++		if (!le && lvp) {
++			VATTR_INIT(&lva);
++			VATTR_WANTED(&lva, va_data_size);
++			if (!vnode_getattr(lvp, &lva, vfs_context_current())) {
++				lsz = lva.va_data_size;
++			}
++			if (lvp->v_mount) {
++				lfs = vfs_statfs(lvp->v_mount)->f_fstypename;
++			}
++			vnode_put(lvp);
++		}
++		snprintf(qcom_emmc_part_row, sizeof(qcom_emmc_part_row),
++		    "os=%d sys=%d dsc=%d l=%d:%s/%llu",
++		    r11_os_err, r11_sys_err, r11_dsc_err, le, lfs, (unsigned long long)lsz);
++	}
  	return error;
  }
  #endif
-@@ -7940,8 +8440,16 @@ load_init_program(proc_t p)
+@@ -7940,8 +8478,16 @@ load_init_program(proc_t p)
  	if (cache_error) panic("offline owner SystemOS mount failed: %d", cache_error);
  #endif
  #if defined(XNU_OWNER_DATA_MOUNT) && XNU_OWNER_DATA_MOUNT
@@ -1399,7 +1505,7 @@ index bcbb026..d5029d9 100644
 +	 * starts; panicking here replaced every other result with a stop screen and
 +	 * is what made "root=0 procs=0" impossible to read past.
 +	 */
-+	{ extern void r11_block_late_probe(void); r11_block_late_probe(); } boot_progress_stage("Data mount enter");
++	boot_progress_stage("Data mount enter");
  	int data_error = native_owner_data_prepare(p, (user_addr_t)scratch_addr);
 -	if (data_error) panic("offline scratch Data mount failed: %d", data_error);
 +	boot_progress_stage("Data mount returned");
@@ -1639,7 +1745,7 @@ diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
 index 1aa5bad..81362e8 100644
 --- a/bsd/vfs/vfs_subr.c
 +++ b/bsd/vfs/vfs_subr.c
-@@ -1206,6 +1206,14 @@ vfs_rootmountalloc(const char *fstypename, const char *devname, mount_t *mpp)
+@@ -1206,6 +1206,15 @@ vfs_rootmountalloc(const char *fstypename, const char *devname, mount_t *mpp)
   */
  extern int (*mountroot)(void);
  
@@ -1648,6 +1754,7 @@ index 1aa5bad..81362e8 100644
 +volatile int native_root_loop_apfs_flags = -1;
 +volatile int native_root_apfs_tried;
 +volatile int native_root_apfs_error = 0x7fffffff;
++char r11_os_vol_path[48] = "";
 +volatile int native_root_attempt_error = 0x7fffffff;
 +char native_root_attempt_name[MFSNAMELEN] = "";
 +
@@ -1752,13 +1859,17 @@ index 1aa5bad..81362e8 100644
  	/*
  	 * Reset any prior "unmounting everything" state.  This handles the
  	 * situation where mount root and then unmountall and re-mountroot
-@@ -1306,7 +1373,13 @@ vfs_mountroot(void)
+@@ -1306,7 +1373,17 @@ vfs_mountroot(void)
  	 */
  	bdevvp_rootvp = rootvp;
  
 +	native_root_loop_entries = 0;
  	for (vfsp = vfsconf; vfsp; vfsp = vfsp->vfc_next) {
 +		native_root_loop_entries++;
++		if (!strncmp(vfsp->vfc_name, "mockfs", MFSNAMELEN) &&
++		    r11_os_vol_path[0] != '\0' && !native_root_apfs_tried) {
++			continue;
++		}
 +		if (!strncmp(vfsp->vfc_name, "apfs", MFSNAMELEN)) {
 +			native_root_loop_apfs_seen = 1;
 +			native_root_loop_apfs_flags = (int)vfsp->vfc_vfsflags;
