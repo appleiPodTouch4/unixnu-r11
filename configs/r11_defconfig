@@ -25,7 +25,7 @@ CONFIG_XNU_NATIVE_PAN=n
 # the first bring-up runs the kernel against a mockfs root.
 CONFIG_XNU_NATIVE_UFS=n
 CONFIG_XNU_NATIVE_RAM_BLOCK=n
-CONFIG_XNU_NATIVE_LEGACY_DISPLAY=n
+CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y
 CONFIG_XNU_NATIVE_MOBILE_DISPLAY=n
 # The board ships the boot progress kit now (package/BootProgress.c + generated
 # BootProgressStubs.c, built by scripts/build-boot-progress.py into

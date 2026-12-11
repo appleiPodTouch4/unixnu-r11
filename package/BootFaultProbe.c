@@ -37,6 +37,19 @@ void boot_progress_user_breakpoint(void *saved,unsigned esr) {capture_exception(
 void boot_progress_user_abort(void *saved,unsigned esr,uint64_t far) {capture_exception(saved,esr,far);}
 // No user memory access on the ordinary noncritical exit reporting path.
 // A captured exception can have a handler; correlate only with a real exit.
+void boot_progress_xpc_regs(char *out, unsigned long cap) {
+ arm_saved_state_t *state = find_user_regs(current_thread());
+ if (!state || !is_saved_state64(state)) return;
+ arm_saved_state64_t *s64 = saved_state64(state);
+ uint64_t x21 = s64->x[21], x22 = s64->x[22];
+ uint64_t off = (x21 > x22 && x21 - x22 < 0x100000ULL) ? (x21 - x22) : x21;
+ snprintf(out, cap, "ln=%llu cd=%lld sub=%lld off=%llx",
+   (unsigned long long)(uint32_t)s64->x[23],
+   (long long)(int32_t)s64->x[25],
+   (long long)(int32_t)s64->x[24],
+   (unsigned long long)off);
+}
+
 void boot_progress_exit_fault(int pid,unsigned signal,char *out,unsigned long capacity) {
  struct boot_fault_record f={0};
  if(__atomic_exchange_n(&fault_lock,1,__ATOMIC_ACQUIRE))return;

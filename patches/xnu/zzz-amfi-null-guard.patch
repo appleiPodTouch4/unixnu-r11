@@ -17,7 +17,17 @@
 +
  	kern_return_t ret = KERN_NOT_SUPPORTED;
  
-@@ -4714,7 +4714,10 @@
+@@ -4535,5 +4535,9 @@
+ 	 * monitor itself.
+ 	 */
++	if (amfi == NULL) {
++		return 0;
++	}
++
+ 	if (platform_supports_reconstitution == false) {
+ #if CODE_SIGNING_MONITOR
+ 		if (csm_enabled() == true) {
+@@ -4714,7 +4718,10 @@
  #endif
  
  	tmp_blob.csb_flags = cs_flags;
@@ -88,7 +98,18 @@
  }
 --- a/bsd/kern/kern_proc.c
 +++ b/bsd/kern/kern_proc.c
-@@ -3324,8 +3324,8 @@
+@@ -3320,12 +3320,19 @@
+ 			goto out;
+ 		}
+ 
++		if (amfi == NULL) {
++			if (csblob_get_entitlements(blob, &start, &length) == 0 && start != NULL && length > 0) {
++				error = csops_copy_token(start, length, usize, uaddr);
++			}
++			goto out;
++		}
++
+ 		void* osent = csblob_os_entitlements_get(blob);
  		if (!osent) {
  			goto out;
  		}
@@ -149,4 +170,24 @@
  		/* Always panic for launchd or equivalents */
  		return true;
  	}
+ 
+--- a/iokit/Kernel/IOService.cpp
++++ b/iokit/Kernel/IOService.cpp
+@@ -5660,6 +5660,16 @@
+ 			UNLOCKNOTIFY();
+ 			unlockForArbitration();
+ 			r11_match_stage = 26;                   /* about to invoke notifiers */
++			if (notifiers[0] && notifiers[0]->getCount()) {
++				_IOServiceNotifier *r11_n0 = (_IOServiceNotifier *)notifiers[0]->getObject(0);
++				char r11_nb[64];
++				snprintf(r11_nb, sizeof(r11_nb), "not0 n=%u h=%llx %.16s",
++				    (unsigned)notifiers[0]->getCount(),
++				    r11_n0 ? (unsigned long long)(uintptr_t)r11_n0->handler : 0ULL,
++				    getName() ? getName() : "?");
++				if (boot_progress_stage) boot_progress_stage(r11_nb);
++			}
+ 			invokeNotifiers(&notifiers[0]);
++			bp_name("not0-ok", getName());
+ 			r11_match_stage = 27;                   /* notifiers done */
+ 			if (keepGuessing && matches->getCount()) {
  

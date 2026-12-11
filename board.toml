@@ -50,6 +50,7 @@ archives = [
   "build-mockfs-fixture.py",
   "build-libpthread-kernel.py",
   "build-r11-block.py",
+  "build-r11-legacy-display.py",
 ]
 
 [device_tree]
@@ -145,8 +146,8 @@ kernel_args = [
   "-v",
   # "serial=3",   # off: no UART on r11; a serial console poll here stalls the
   #            IOKit match pass (svc 38) before bsd_init
-  "debug=0x14e",
-  "kt_fixed_zones=120",
+  # "debug=0x14e",
+  # "kt_fixed_zones=120",
   # "armcpu-diagnostics=1",   # off: no UART on r11; a serial console poll here stalls the
   #            IOKit match pass (svc 38) before bsd_init
   # BootProgress panel (kits/r11 BootProgress.c): boot_progress_init() bails out
@@ -163,11 +164,13 @@ kernel_args = [
   # says so in the top bar without ever suspending the OS, which is what a boot
   # bring-up needs.
   "boot-progress=2",
-  "r11-panel-minimal=0",
+  # "r11-panel-minimal=0",
   "amfi_get_out_of_my_way=1",
   "cs_enforcement_disable=1",
+  "launchd_unsecure_cache=1",
+  "sheng-aks=1",
   # boot-progress-sync=0: monitor thread repaints periodically without burning CPU in _bp_line_bg
-  "boot-progress-sync=0",
+  # "boot-progress-sync=0",
   # SMP (rmx1971 cpu-area recipe; parsed by drivers/ArmCpu/ArmCpu.cpp):
   # sheng-smp=1 opts in to secondary startup, cpus=8 lets XNU parse the whole
   # topology, armcpu-self-ipi=1 works around this GIC's SGI behaviour. The
@@ -268,11 +271,11 @@ kernel_args = [
   "offline-legacy-register=1",
   "offline-legacy-gop=1",
   "offline-legacy-unit-scale=2",
-  # "offline-legacy-pm=1",
+  "offline-legacy-pm=1",
   "offline-legacy-validate=1",
   "offline-legacy-transfer=1",
   "offline-legacy-cpu-present=1",
-  # "offline-legacy-phase=4",   # off: room for r11-apfs-register (608-byte budget)
+  "offline-legacy-phase=4",
   # "offline-mobile-graphics-client=1",   # off: probe only; keeps the line under 608 bytes
   "offline-mobile-graphics-load=1",
   # Bring-up: the root is the eMMC bdevsw device vfs_subr.c forces, not an
@@ -585,12 +588,18 @@ kernel_args = [
 # 两个节点都填：Image4 的取值路径没公开（kern_csr.c 里 iuos 读 manifest-properties，
 # internal-use-only-unit 读 /chosen），重复一份没有副作用。
 [adt.chosen.u32]
-"mix-n-match-prevention-status" = 0   # 0 = 未阻止 → 允许 mix-n-match（dev 融合的语义）
+"amfi-only-platform-code" = 1
+"debug-enabled" = 1
+"ephemeral-storage" = 1
+"mix-n-match-prevention-status" = 0
 "internal-use-only-unit" = 0
 "research-enabled" = 0
 "engineering-use-only-unit" = 0
 "factory-prerelease-global-trust" = 0
-"ephemeral-storage" = 1
+
+[adt.chosen.string]
+"crypto-hash-method" = "sha2-384"
+"osenvironment" = "main"
 
 [adt.chosen.bytes]
 # Explicit bring-up boot-set identity (SHA-384 of "UkeBringup.BootSet.v1\0"),
@@ -603,6 +612,13 @@ kernel_args = [
 "research-enabled" = 0
 "engineering-use-only-unit" = 0
 "factory-prerelease-global-trust" = 0
+"certificate-production-status" = 1
+"certificate-security-mode" = 1
+"effective-production-status-ap" = 1
+"effective-security-mode-ap" = 1
+
+[adt.manifest_properties.bytes]
+"BNCH" = "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
 
 [payload.adt]
 # Platform identity is spoofed to the OS profile reference machine (iPhone X /

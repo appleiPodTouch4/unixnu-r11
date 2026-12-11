@@ -172,12 +172,13 @@
  		}
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -1,3 +1,4 @@
+@@ -1,3 +1,5 @@
 +#include <kern/boot_progress.h>
++char r11_spawn_eacces[96];
  /*
   * Copyright (c) 2000-2020 Apple Inc. All rights reserved.
   *
-@@ -1343,7 +1344,10 @@
+@@ -1343,7 +1345,10 @@
  	/*
  	 * Actually load the image file we previously decided to load.
  	 */
@@ -188,7 +189,7 @@
  	if (lret != LOAD_SUCCESS) {
  		error = load_return_to_errno(lret);
  
-@@ -2045,6 +2049,8 @@
+@@ -2045,6 +2050,8 @@
  	goto done;
  
  badtoolate:
@@ -197,6 +198,53 @@
  	/* Don't allow child process to execute any instructions */
  	if (!spawn) {
  		{
+@@ -2718,6 +2725,12 @@
+ 			error = open1(imgp->ip_vfs_context, ndp,
+ 			    psfa->psfaa_openargs.psfao_oflag,
+ 			    vap, NULL, NULL, &origfd, AUTH_OPEN_NOAUTHFD);
++			if (error == EACCES && !r11_spawn_eacces[0]) {
++				snprintf(r11_spawn_eacces, sizeof(r11_spawn_eacces),
++				    "sfa_open fl=%x u=%u p=%.42s", psfa->psfaa_openargs.psfao_oflag,
++				    (unsigned)kauth_cred_getuid(vfs_context_ucred(imgp->ip_vfs_context)),
++				    psfa->psfaa_openargs.psfao_path);
++			}
+ 
+ 			kfree_type(typeof(*__open_data), __open_data);
+ 
+@@ -4222,6 +4234,11 @@
+ 	}
+ 
+ bad:
++	if (error == EACCES && !r11_spawn_eacces[0]) {
++		snprintf(r11_spawn_eacces, sizeof(r11_spawn_eacces),
++		    "ps_bad sfa=%d ed=%d fl=%x u=%u", imgp->ip_px_sfa != NULL,
++		    (int)exec_done, (unsigned)px_sa.psa_flags, (unsigned)kauth_cred_getuid(kauth_cred_get()));
++	}
+ 
+ 	if (error == 0) {
+ 		/* reset delay idle sleep status if set */
+@@ -6295,6 +6312,9 @@
+ #if CONFIG_MACF
+ 	error = mac_vnode_check_exec(imgp->ip_vfs_context, vp, imgp);
+ 	if (error) {
++		if (error == EACCES && !r11_spawn_eacces[0]) {
++			snprintf(r11_spawn_eacces, sizeof(r11_spawn_eacces), "perm_mac u=%u", (unsigned)kauth_cred_getuid(vfs_context_ucred(imgp->ip_vfs_context)));
++		}
+ 		return error;
+ 	}
+ #endif
+@@ -6307,5 +6327,11 @@
+ 		action |= KAUTH_VNODE_READ_DATA;
+ 	}
+ 	if ((error = vnode_authorize(vp, NULL, action, imgp->ip_vfs_context)) != 0) {
++		if (error == EACCES && !r11_spawn_eacces[0]) {
++			snprintf(r11_spawn_eacces, sizeof(r11_spawn_eacces), "perm_auth m=%o fu=%u cu=%u/%u",
++			    (unsigned)vap->va_mode, (unsigned)vap->va_uid,
++			    (unsigned)kauth_cred_getuid(vfs_context_ucred(imgp->ip_vfs_context)),
++			    (unsigned)kauth_cred_getruid(vfs_context_ucred(imgp->ip_vfs_context)));
++		}
+ 		return error;
+ 	}
 @@ -7380,6 +7383,7 @@
  void
  load_init_program(proc_t p)

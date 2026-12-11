@@ -348,7 +348,7 @@ index 02be5c6..f5e54e2 100644
  /* Root device for rd=emmcroot0. */
  int qcom_emmc_rootdev(dev_t *dev);
  
-@@ -2150,5 +2353,111 @@ qcom_emmc_rootdev(dev_t *dev)
+@@ -2150,5 +2353,148 @@ qcom_emmc_rootdev(dev_t *dev)
  	}
  	*dev = su.bdev;
  	qcom_emmc_blocks = su.nblocks;
@@ -370,22 +370,32 @@ index 02be5c6..f5e54e2 100644
  	return 0;
  }
 +
++static inline uint64_t
++r11_cntpct(void)
++{
++	uint64_t v;
++	__asm__ volatile("mrs %0, cntpct_el0" : "=r"(v));
++	return v;
++}
++
 +static int
 +r11_pio_read_one(uint64_t lba, uint8_t *buf)
 +{
-+	uint64_t deadline = timeout_ns(CMD_TIMEOUT_NS);
++	/* 19.2 MHz cntpct_el0: 1 ms = 19200 ticks, 500 us = 9600 ticks, 200 ms = 3840000 ticks */
++	uint64_t deadline = r11_cntpct() + 3840000ull;
 +	uint32_t s;
 +	unsigned w;
 +
 +	if (hc_rd(SDHCI_PRESENT_STATE) & (SDHCI_CMD_INHIBIT | SDHCI_DATA_INHIBIT)) {
 +		hc_wr8(SDHCI_SOFTWARE_RESET, 0x06u);
-+		uint64_t rd = timeout_ns(20ull * NSEC_PER_MSEC);
++		uint64_t rd = r11_cntpct() + 384000ull;
 +		while (hc_rd8(SDHCI_SOFTWARE_RESET) & 0x06u) {
-+			if (!wait_deadline(rd)) break;
++			if (r11_cntpct() > rd) break;
 +		}
 +	}
-+	if (emmc_wait(SDHCI_CMD_INHIBIT, 0, deadline) ||
-+	    emmc_wait(SDHCI_DATA_INHIBIT, 0, deadline)) return 0x101;
++	while (hc_rd(SDHCI_PRESENT_STATE) & (SDHCI_CMD_INHIBIT | SDHCI_DATA_INHIBIT)) {
++		if (r11_cntpct() > deadline) return 0x101;
++	}
 +	hc_wr(SDHCI_INT_STATUS, 0xffffffffu);
 +	hc_wr16(SDHCI_BLOCK_SIZE, EMMC_BLOCK);
 +	hc_wr16(SDHCI_BLOCK_COUNT, 1);
@@ -401,12 +411,12 @@ index 02be5c6..f5e54e2 100644
 +			hc_wr8(SDHCI_SOFTWARE_RESET, 0x06u);
 +			return 0x102;
 +		}
-+		if (!wait_deadline(deadline)) return 0x103;
++		if (r11_cntpct() > deadline) return 0x103;
 +	}
 +	{
-+		uint64_t bw = timeout_ns(20ull * NSEC_PER_MSEC);
++		uint64_t bw = r11_cntpct() + 384000ull;
 +		while (!(hc_rd(SDHCI_PRESENT_STATE) & SDHCI_BUF_READ_EN)) {
-+			if (!wait_deadline(bw)) { hc_wr8(SDHCI_SOFTWARE_RESET, 0x06u); return 0x104; }
++			if (r11_cntpct() > bw) { hc_wr8(SDHCI_SOFTWARE_RESET, 0x06u); return 0x104; }
 +		}
 +		uint32_t *dst = (uint32_t *)buf;
 +		for (w = 0; w < EMMC_BLOCK / 4; w++) {
@@ -414,10 +424,10 @@ index 02be5c6..f5e54e2 100644
 +		}
 +	}
 +	{
-+		uint64_t tw = timeout_ns(500ull * NSEC_PER_USEC);
++		uint64_t tw = r11_cntpct() + 9600ull;
 +		while (!(hc_rd(SDHCI_INT_STATUS) & SDHCI_INT_TX_COMPLETE)) {
 +			if (!(hc_rd(SDHCI_PRESENT_STATE) & SDHCI_DATA_INHIBIT)) break;
-+			if (!wait_deadline(tw)) break;
++			if (r11_cntpct() > tw) break;
 +		}
 +	}
 +	hc_wr(SDHCI_INT_STATUS, 0xffffffffu);
@@ -433,10 +443,37 @@ index 02be5c6..f5e54e2 100644
 +	if (!qcom_emmc_early) lck_mtx_lock(&qcom_emmc_lock);
 +	if (!r11_clk_boosted) {
 +		r11_clk_boosted = 1;
-+		static const uint32_t r11_rates[] = { 25000u, 12500u, 4000u, 400u };
 +		uint8_t probe_blk[512];
-+		for (unsigned ri = 0; ri < 4; ri++) {
++		uint32_t resp[4];
++		uint8_t best_hc1 = 0x00u;
++		/* 1. Try 8-bit -> 4-bit -> 1-bit bus width at safe clock, verified on LBA 1 */
++		static const struct { uint32_t bw_arg; uint8_t hc1; } widths[] = {
++			{ 0x03b70200u, 0x20u }, /* 8-bit SDR */
++			{ 0x03b70100u, 0x02u }, /* 4-bit SDR */
++			{ 0x03b70000u, 0x00u }, /* 1-bit fallback */
++		};
++		for (unsigned wi = 0; wi < 3; wi++) {
++			(void)emmc_cmd(6, widths[wi].bw_arg,
++			    SDHCI_CMD_RESP_R48B | SDHCI_CMD_CRC | SDHCI_CMD_INDEX, resp, NULL, 0);
++			delay(2000);
++			hc_wr8(SDHCI_HOST_CONTROL, widths[wi].hc1);
++			if (r11_pio_read_one(1, probe_blk) == 0 &&
++			    memcmp(probe_blk, "EFI PART", 8) == 0) {
++				best_hc1 = widths[wi].hc1;
++				break;
++			}
++			hc_wr8(SDHCI_SOFTWARE_RESET, 0x06u);
++			delay(1000);
++		}
++		/* 2. Try High-Speed 50 MHz first, then fall back to 25 -> 12.5 -> 4 -> 0.4 MHz */
++		(void)emmc_cmd(6, 0x03b90100u,
++		    SDHCI_CMD_RESP_R48B | SDHCI_CMD_CRC | SDHCI_CMD_INDEX, resp, NULL, 0);
++		delay(2000);
++		static const uint32_t r11_rates[] = { 50000u, 25000u, 12500u, 4000u, 400u };
++		for (unsigned ri = 0; ri < 5; ri++) {
++			hc_wr8(SDHCI_HOST_CONTROL, (uint8_t)(best_hc1 | (r11_rates[ri] >= 50000u ? 0x04u : 0x00u)));
 +			emmc_clock_set_rate(r11_rates[ri]);
++			qcom_emmc_hc1 = hc_rd8(SDHCI_HOST_CONTROL);
 +			sirius_emmc_clock = hc_rd16(SDHCI_CLOCK_CONTROL);
 +			if (r11_pio_read_one(1, probe_blk) == 0 &&
 +			    memcmp(probe_blk, "EFI PART", 8) == 0) {
@@ -1287,7 +1324,7 @@ index bcbb026..d5029d9 100644
  #endif
  	native_owner_data_seed_base = base;
  	native_owner_data_seed_size = size;
-@@ -7775,8 +8195,178 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+@@ -7775,8 +8195,183 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
  	    (error = copyout("/private/var", request.path, 13)) ||
  	    (error = copyout(device_path, spec, strlen(device_path) + 1)) ||
  	    (error = copyout(payload, request.data, sizeof(payload)))) goto done;
@@ -1418,6 +1455,11 @@ index bcbb026..d5029d9 100644
 +				r11_dsc_err = vnode_lookup("/System/Library/Caches/com.apple.dyld", 0, &dscvp, vfs_context_current());
 +				if (dscvp) vnode_put(dscvp);
 +			}
++		}
++		{
++			extern int devfs_kernel_mount(char *);
++			char devpath2[] = "/dev";
++			(void)devfs_kernel_mount(devpath2);
 +		}
 +		(void)copyout("apfs", request.type, 5);
 +		(void)copyout("/private/var", request.path, 13);
@@ -1691,6 +1733,14 @@ index 6cbfce2..0a242ad 100644
  		} else if (!strncmp(cnp->cn_nameptr, "dev", 4)) {
  			mockfs_fsnode_child_by_type(fsnode, MOCKFS_DEV, &target_fsnode);
  		} else if (!strncmp(cnp->cn_nameptr, "dyld", 5)) {
+@@ -186,6 +204,6 @@ mockfs_getattr(struct vnop_getattr_args * ap)
+ 	bzero(vap, sizeof(*vap));
+ 	VATTR_RETURN(vap, va_nlink, 1); /* Simply assert that someone has at least one link to us */
+-	VATTR_RETURN(vap, va_mode, VREAD | VWRITE | VEXEC);
++	VATTR_RETURN(vap, va_mode, 0755);
+ 	VATTR_RETURN(vap, va_fileid, fsnode->type);
+ 	VATTR_RETURN(vap, va_total_size, fsnode->size);
+ 	VATTR_RETURN(vap, va_total_alloc, fsnode->size);
 diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
 index 6bf58c3..7feee53 100644
 --- a/bsd/vfs/kpi_vfs.c

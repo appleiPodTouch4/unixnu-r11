@@ -55,6 +55,9 @@ enum {BpXpcFails = 32};
 static struct {char label[64];unsigned short count;int status;unsigned ns;uint64_t code;} xpc_fails[BpXpcFails];
 static unsigned xpc_fail_count,xpc_fail_lock,xpc_fail_dropped;
 static uint8_t xpc_args[512];
+static char r11_xpc_bb_regs[64];
+extern void boot_progress_xpc_regs(char *, unsigned long) __attribute__((weak_import));
+extern char r11_spawn_eacces[96] __attribute__((weak_import));
 static void xpc_fail_note(int status,unsigned ns,uint64_t code) {
   char label[64]="?";
   if(!__atomic_exchange_n(&xpc_fail_lock,1,__ATOMIC_ACQUIRE)) {
@@ -76,6 +79,8 @@ static void xpc_fail_note(int status,unsigned ns,uint64_t code) {
     if(i<xpc_fail_count) {
       if(xpc_fails[i].count<65535)++xpc_fails[i].count;
       xpc_fails[i].status=status;xpc_fails[i].ns=ns;xpc_fails[i].code=code;
+      if(strnstr(label,"backboard",64) && boot_progress_xpc_regs && !r11_xpc_bb_regs[0])
+        boot_progress_xpc_regs(r11_xpc_bb_regs, sizeof(r11_xpc_bb_regs));
     } else ++xpc_fail_dropped;
     __atomic_store_n(&xpc_fail_lock,0,__ATOMIC_RELEASE);
   } else __atomic_fetch_add(&xpc_fail_dropped,1,__ATOMIC_RELAXED);
@@ -1053,9 +1058,19 @@ static void draw(unsigned now) {
     }
   }
   if (!visible->frozen && &native_legacy_stage) {
-    snprintf(b,sizeof(b),"DISPLAY stage=%u PM=%u calls=%u callbacks=%u guard=%u owned=%u",
+    extern volatile uint32_t native_legacy_surface_found __attribute__((weak_import));
+    extern volatile uint32_t native_legacy_dt_attached __attribute__((weak_import));
+    extern volatile uint32_t native_keyevents_stage __attribute__((weak_import));
+    extern volatile uint32_t native_aks_opens __attribute__((weak_import));
+    extern volatile uint32_t native_aks_calls __attribute__((weak_import));
+    snprintf(b,sizeof(b),"DISPLAY st=%u PM=%u/%u/%u own=%u surf=%u dt=%u aks=%u/%u/%u",
       native_legacy_stage,native_legacy_pm_stage,native_legacy_pm_calls,native_legacy_pm_callbacks,
-      native_legacy_guard_slot,boot_progress_display_owned);line(31,b,0xffffff00);
+      boot_progress_display_owned,
+      &native_legacy_surface_found?native_legacy_surface_found:0u,
+      &native_legacy_dt_attached?native_legacy_dt_attached:0u,
+      &native_keyevents_stage?native_keyevents_stage:0u,
+      &native_aks_opens?native_aks_opens:0u,
+      &native_aks_calls?native_aks_calls:0u);line(31,b,0xffffff00);
     snprintf(b,sizeof(b),"SWAP calls=%u accepted=%u reason=%u COPY calls=%u status=%08x bytes=%llu retired=%u",
       native_legacy_swap_validation_calls,native_legacy_swap_validation_result,native_legacy_swap_validation_reason,
       native_legacy_transfer_calls,(unsigned)native_legacy_transfer_status,native_legacy_transfer_bytes,
@@ -1123,7 +1138,65 @@ static void draw(unsigned now) {
       line(43,b,0xff00ffcc);
     }
   } else line(43,b,0xffaaaaaa);
-  if(&native_ufs_verify_ticks && &native_ufs_read_ticks) {
+  {
+    extern volatile uint32_t native_legacy_registration_calls __attribute__((weak_import));
+    extern volatile uint32_t r11_ui_bb_ex, r11_ui_bb_st, r11_ui_bb_ns, r11_ui_bb_exec;
+    extern volatile uint32_t r11_ui_sb_ex, r11_ui_sb_st, r11_ui_sb_ns;
+    extern volatile uint64_t r11_ui_sb_code;
+    extern volatile uint32_t r11_ui_ca_ex, r11_ui_ca_st;
+    extern char r11_sb_crash[200];
+    snprintf(b,sizeof(b),"UI reg=%u bb=%u/%u(%x) sb=%u(%x/%u/%llx) xpc=%u",
+      &native_legacy_registration_calls?native_legacy_registration_calls:0u,
+      r11_ui_bb_exec,r11_ui_bb_ex,r11_ui_bb_st,
+      r11_ui_sb_ex,r11_ui_sb_st,r11_ui_sb_ns,(unsigned long long)r11_ui_sb_code,
+      xpc_fail_count);
+    line(46,b,0xff66ff66);
+    {
+      char x1[BP_COLS], x2[BP_COLS];
+      extern char r11_bb_crash[200], r11_bb_reason[200];
+      x1[0]=0; x2[0]=0;
+      if(r11_bb_crash[0] || r11_bb_reason[0]) {
+        if(r11_bb_reason[0]) {
+          snprintf(x1,sizeof(x1),"BB-EXC1 %.83s",r11_bb_reason);
+          if(strlen(r11_bb_reason)>83)
+            snprintf(x2,sizeof(x2),"BB-EXC2 %.83s",r11_bb_reason+83);
+          else
+            snprintf(x2,sizeof(x2),"BB-BT %.85s",r11_bb_crash);
+        } else {
+          snprintf(x1,sizeof(x1),"BB-BT1 %.84s",r11_bb_crash);
+          snprintf(x2,sizeof(x2),"BB-BT2 %.84s",strlen(r11_bb_crash)>84?r11_bb_crash+84:"-");
+        }
+        line(36,x1,0xff00ffff);
+        line(37,x2,0xff00ffff);
+      } else {
+      unsigned nxf = xpc_fail_count;
+      if(nxf) {
+        int bb_i = -1;
+        for(unsigned i=0;i<nxf && i<BpXpcFails;++i)
+          if(strnstr(xpc_fails[i].label,"backboard",64)) { bb_i=(int)i; break; }
+        if(bb_i>=0) {
+          snprintf(x1,sizeof(x1),"XPC-BB n=%u st=%x %.55s",
+            xpc_fails[bb_i].count,(unsigned)xpc_fails[bb_i].status,
+            r11_xpc_bb_regs[0]?r11_xpc_bb_regs:"-");
+        } else {
+          snprintf(x1,sizeof(x1),"XPC0 %.26s(%u:%x) | %.26s(%u:%x)",
+            xpc_fails[0].label,xpc_fails[0].count,(unsigned)xpc_fails[0].status,
+            nxf>1?xpc_fails[1].label:"-",nxf>1?xpc_fails[1].count:0u,nxf>1?(unsigned)xpc_fails[1].status:0u);
+        }
+        if(&r11_spawn_eacces && r11_spawn_eacces[0]) {
+          snprintf(x2,sizeof(x2),"SPAWN13 %.70s",r11_spawn_eacces);
+        } else {
+          snprintf(x2,sizeof(x2),"XPC2 %.26s(%u:%x) | %.26s(%u:%x)",
+            nxf>2?xpc_fails[2].label:"-",nxf>2?xpc_fails[2].count:0u,nxf>2?(unsigned)xpc_fails[2].status:0u,
+            nxf>3?xpc_fails[3].label:"-",nxf>3?xpc_fails[3].count:0u,nxf>3?(unsigned)xpc_fails[3].status:0u);
+        }
+        line(36,x1,0xff00ffff);
+        line(37,x2,0xff00ffff);
+      }
+      }
+    }
+  }
+  if(0 && &native_ufs_verify_ticks && &native_ufs_read_ticks) {
     uint64_t freq;__asm__ volatile("mrs %0,cntfrq_el0":"=r"(freq));if(!freq)freq=1;
     uint64_t vt=__atomic_load_n(&native_ufs_verify_ticks,__ATOMIC_RELAXED),rt=__atomic_load_n(&native_ufs_read_ticks,__ATOMIC_RELAXED);
     uint64_t blocks=__atomic_load_n(&native_ufs_verified_blocks,__ATOMIC_RELAXED);
@@ -1134,7 +1207,7 @@ static void draw(unsigned now) {
   snprintf(b,sizeof(b),"MEM totalMiB=%llu free4K=%u active=%u inactive=%u wired=%u speculative=%u",
     max_mem>>20,vm_page_free_count,vm_page_active_count,vm_page_inactive_count,
     vm_page_wire_count,vm_page_speculative_count);line(35,b,0xffffff00);
-  if(&native_ram_block_sparse){
+  if(0 && &native_ram_block_sparse){
     snprintf(b,sizeof(b),"RAMDISK sparse=%u capacityMiB=%llu residentKiB=%llu; free min/reserved/target=%u/%u/%u",
       native_ram_block_sparse,native_ram_block_bytes>>20,native_ram_block_resident_bytes>>10,
       vm_page_free_min,vm_page_free_reserved,vm_page_free_target);line(36,b,0xffffff00);
@@ -1357,15 +1430,46 @@ void boot_progress_process_stage(int pid,const char *name,const char *text) {
     return;
   }
   char stamped[BP_COLS];unsigned now=seconds();
-  if(!strncmp(text,"exec process signature",22))census_note(name,0);
+  if(!strncmp(text,"exec process signature",22)) {
+    census_note(name,0);
+    if(name && !strncmp(name,"backboard",9)) { extern volatile uint32_t r11_ui_bb_exec; r11_ui_bb_exec++; }
+  }
   snprintf(stamped,sizeof(stamped),"target pid=%d %.24s %.70s",pid,name,text);
   bp_stage(&state,stamped,now);
   if((!started || pid==1) && !state.frozen)draw(now);
   release();
   sync_paint();
 }
+volatile uint32_t r11_ui_bb_ex, r11_ui_bb_st, r11_ui_bb_ns, r11_ui_bb_exec;
+volatile uint32_t r11_ui_sb_ex, r11_ui_sb_st, r11_ui_sb_ns;
+volatile uint64_t r11_ui_sb_code;
+volatile uint32_t r11_ui_ca_ex, r11_ui_ca_st;
+char r11_sb_crash[200];
+char r11_bb_crash[200];
+char r11_bb_reason[200];
 void boot_progress_exit(int pid,const char *name,int status,unsigned ns,uint64_t code) {
   if(!enabled)return;
+  if(name) {
+    if(!strncmp(name,"backboard",9)) {
+      r11_ui_bb_ex++; r11_ui_bb_st=(uint32_t)status; r11_ui_bb_ns=ns;
+      unsigned sig=(unsigned)status&127;
+      if(sig && boot_progress_exit_fault && !r11_bb_crash[0])
+        boot_progress_exit_fault(pid,sig,r11_bb_crash,sizeof(r11_bb_crash));
+      if(sig==6 && boot_progress_exit_reason && !r11_bb_reason[0]) {
+        if(&boot_progress_throw_text) boot_progress_throw_text[0]=0;
+        boot_progress_exit_reason(pid,sig,r11_bb_reason,sizeof(r11_bb_reason));
+        if(&boot_progress_throw_text && boot_progress_throw_text[0])
+          strlcpy(r11_bb_reason,boot_progress_throw_text,sizeof(r11_bb_reason));
+      }
+    }
+    else if(!strncmp(name,"SpringBoar",10)) {
+      r11_ui_sb_ex++; r11_ui_sb_st=(uint32_t)status; r11_ui_sb_ns=ns; r11_ui_sb_code=code;
+      unsigned sig=(unsigned)status&127;
+      if(sig && boot_progress_exit_fault && !r11_sb_crash[0])
+        boot_progress_exit_fault(pid,sig,r11_sb_crash,sizeof(r11_sb_crash));
+    }
+    else if(!strncmp(name,"CARender",8)) { r11_ui_ca_ex++; r11_ui_ca_st=(uint32_t)status; }
+  }
   census_note(name,1);
   if(name && !strcmp(name,"xpcproxy") && pid==proc_selfpid())xpc_fail_note(status,ns,code);
   if(__atomic_exchange_n(&exit_lock,1,__ATOMIC_ACQUIRE)) {
