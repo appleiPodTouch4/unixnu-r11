@@ -76,6 +76,44 @@
  				if ((offset & PAGE_MASK) || offset >= codeLimit ||
  				    blob->csb_native4k_hashes == NULL ||
  				    index >= blob->csb_native4k_hash_count ||
+@@ -6170,17 +6170,31 @@
++uint32_t cs_text_fixup_offhit;
++uint32_t cs_text_fixup_namehit;
++uint32_t cs_text_fixup_valword;
++
+ uint32_t
+ cs_text_fixup_page(struct vnode *vp, memory_object_offset_t page_offset, void *kva)
+ {
+ 	uint32_t written = 0;
++	proc_t cp = current_proc();
+ 	for (uint32_t i = 0; i < cs_text_fixup_count; i++) {
+ 		const struct cs_text_fixup *f = &cs_text_fixups[i];
+-		if (f->offset < page_offset || f->offset + f->length > page_offset + PAGE_SIZE) {
++		boolean_t off_ok = (f->offset >= page_offset && f->offset + f->length <= page_offset + PAGE_SIZE);
++		boolean_t proc_ok = (cp != NULL && strcmp(cp->p_comm, f->name) == 0);
++		if (proc_ok) {
++			os_atomic_inc(&cs_text_fixup_offhit, relaxed);
++		}
++		if (!off_ok) {
++			if (!(f->length >= 8 && proc_ok)) {
++				continue;
++			}
++		}
++		if (off_ok && !proc_ok && (vp == NULLVP || vp->v_name == NULL || strcmp(vp->v_name, f->name) != 0)) {
+ 			continue;
+ 		}
+-		if (vp == NULLVP || vp->v_name == NULL || strcmp(vp->v_name, f->name) != 0) {
++		os_atomic_inc(&cs_text_fixup_namehit, relaxed);
++		uint8_t *at = (uint8_t *)kva + (f->offset & PAGE_MASK);
++		if (memcmp(at, f->original, f->length) != 0) {
+ 			continue;
+ 		}
+-		uint8_t *at = (uint8_t *)kva + (f->offset - page_offset);
+-		if (memcmp(at, f->original, f->length) != 0) {
+-			continue;
+-		}
++		cs_text_fixup_valword = (uint32_t)(page_offset >> 12);
+ 		memcpy(at, f->replacement, f->length);
 --- a/bsd/kern/kern_cs.c
 +++ b/bsd/kern/kern_cs.c
 @@ -511,6 +511,6 @@
@@ -121,12 +159,18 @@
  		} else {
 --- a/iokit/bsddev/IOKitBSDInit.cpp
 +++ b/iokit/bsddev/IOKitBSDInit.cpp
-@@ -1489,6 +1489,6 @@
+@@ -1489,6 +1489,13 @@
  	/* Validate input arguments */
--	if (task == kernel_task || entitlement == NULL || value == NULL) {
-+	if (task == kernel_task || entitlement == NULL || value == NULL || amfi == NULL) {
+ 	if (task == kernel_task || entitlement == NULL || value == NULL) {
  		return false;
  	}
++	if (amfi == NULL) {
++		OSObject *obj = IOUserClient::copyClientEntitlement(task, entitlement);
++		OSString *str = OSDynamicCast(OSString, obj);
++		boolean_t match = (str != NULL && strcmp(str->getCStringNoCopy(), value) == 0);
++		OSSafeReleaseNULL(obj);
++		return match;
++	}
  	proc_t proc = (proc_t)get_bsdtask_info(task);
  
 @@ -1520,6 +1520,9 @@
@@ -139,23 +183,134 @@
 +	}
  	proc_t proc = (proc_t)get_bsdtask_info(task);
  
-@@ -1553,6 +1553,6 @@
+@@ -1553,6 +1553,13 @@
  	/* Validate input arguments */
--	if (task == kernel_task || entitlement == NULL) {
-+	if (task == kernel_task || entitlement == NULL || amfi == NULL) {
+ 	if (task == kernel_task || entitlement == NULL) {
  		return NULL;
  	}
++	if (amfi == NULL) {
++		OSObject *obj = IOUserClient::copyClientEntitlement(task, entitlement);
++		OSString *str = OSDynamicCast(OSString, obj);
++		char *res = str ? copyOSStringAsCString(str) : NULL;
++		OSSafeReleaseNULL(obj);
++		return res;
++	}
  	proc_t proc = (proc_t)get_bsdtask_info(task);
  
 --- a/iokit/Kernel/IOUserClient.cpp
 +++ b/iokit/Kernel/IOUserClient.cpp
-@@ -1501,5 +1501,5 @@
+@@ -602,12 +602,24 @@
++extern "C" {
++uint32_t r11_mfb_calls, r11_mfb_errs, r11_mfb_sel[10];
++int32_t r11_mfb_rc[10];
++uint32_t r11_surf_calls, r11_surf_errs;
++uint32_t r11_bb_open_n;
++char r11_bb_open_log[96];
++}
++
+ void
+ iokit_remove_connect_reference(LIBKERN_CONSUMED io_object_t obj )
+ {
+ 	IOUserClient * uc;
+ 	bool           finalize = false;
+ 
+ 	if (!obj) {
+ 		return;
+ 	}
++	uintptr_t r11_vt = *(const uintptr_t *)obj;
++	if (r11_vt < 0xfffffff004000000ULL || r11_vt >= 0xfffffff010000000ULL) {
++		return;
++	}
+ 
+ 	if ((uc = OSDynamicCast(IOUserClient, obj))) {
+ 		if (1 == OSDecrementAtomic(&uc->__ipc) && uc->isInactive()) {
+@@ -1501,7 +1501,30 @@
  	/* Validate input arguments */
--	if (task == kernel_task || entitlement == NULL) {
-+	if (task == kernel_task || entitlement == NULL || amfi == NULL) {
+ 	if (task == kernel_task || entitlement == NULL) {
  		return NULL;
  	}
  	proc_t proc = (proc_t)get_bsdtask_info(task);
++	if (amfi == NULL) {
++		if (proc == NULL) {
++			return NULL;
++		}
++		struct cs_blob *blob = csproc_get_blob(proc);
++		void *start = NULL;
++		size_t length = 0;
++		if (blob == NULL || csblob_get_entitlements(blob, &start, &length) != 0 ||
++		    start == NULL || length <= 8) {
++			return NULL;
++		}
++		OSObject *parsed = OSUnserializeXML((const char *)start + 8, length - 8);
++		OSDictionary *dict = OSDynamicCast(OSDictionary, parsed);
++		OSObject *val = NULL;
++		if (dict != NULL) {
++			val = dict->getObject(entitlement);
++			if (val != NULL) {
++				val->retain();
++			}
++		}
++		OSSafeReleaseNULL(parsed);
++		return val;
++	}
+ 
+ 	kern_return_t ret = amfi->OSEntitlements.copyEntitlementAsOSObjectWithProc(
+@@ -4355,6 +4355,22 @@
+ 		}
+ #endif
+ 		res = service->newUserClient( owningTask, (void *) owningTask,
+ 		    connect_type, propertiesDict, &client );
++		{
++			proc_t cp = (proc_t)get_bsdtask_info(owningTask);
++			char pname[17] = {};
++			if (cp) proc_name(proc_pid(cp), pname, sizeof(pname));
++			if (strncmp(pname, "backboard", 9) == 0) {
++				const OSMetaClass *mc = service->getMetaClass();
++				const char *cn = mc ? mc->getClassName() : "?";
++				uint32_t n = (uint32_t)OSIncrementAtomic((SInt32 *)&r11_bb_open_n);
++				if (n < 6) {
++					size_t pos = strlen(r11_bb_open_log);
++					if (pos + 16 < sizeof(r11_bb_open_log)) {
++						snprintf(r11_bb_open_log + pos, sizeof(r11_bb_open_log) - pos, "%.7s:%x ", cn, (unsigned)res);
++					}
++				}
++			}
++		}
+ 
+ 		if (propertiesDict) {
+@@ -5031,8 +5031,32 @@
++	bool r11_is_mfb = false, r11_is_surf = false;
++	{
++		const OSMetaClass *mc = client->getMetaClass();
++		const char *cn = mc ? mc->getClassName() : NULL;
++		if (cn) {
++			r11_is_mfb = (strcmp(cn, "IOMobileFramebufferUserClient") == 0);
++			r11_is_surf = (strcmp(cn, "IOSurfaceRootUserClient") == 0);
++		}
++	}
+ 	if (filterPolicy && gIOUCFilterCallbacks->io_filter_applier) {
+ 		ret = gIOUCFilterCallbacks->io_filter_applier(client, filterPolicy, io_filter_type_external_method, selector);
+ 	}
+ 	if (kIOReturnSuccess == ret) {
+ 		ret = client->callExternalMethod( selector, &args );
+ 	}
++	if (r11_is_mfb) {
++		uint32_t c = (uint32_t)OSIncrementAtomic((SInt32 *)&r11_mfb_calls);
++		if (ret != kIOReturnSuccess) {
++			OSIncrementAtomic((SInt32 *)&r11_mfb_errs);
++		}
++		if (c < 10) {
++			r11_mfb_sel[c] = selector;
++			r11_mfb_rc[c] = (int32_t)ret;
++		}
++	} else if (r11_is_surf) {
++		OSIncrementAtomic((SInt32 *)&r11_surf_calls);
++		if (ret != kIOReturnSuccess) {
++			OSIncrementAtomic((SInt32 *)&r11_surf_errs);
++		}
++	}
+ 
+ 	*scalar_outputCnt = args.scalarOutputCount;
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
 @@ -1666,8 +1666,12 @@
@@ -171,23 +326,24 @@
  		return true;
  	}
  
---- a/iokit/Kernel/IOService.cpp
-+++ b/iokit/Kernel/IOService.cpp
-@@ -5660,6 +5660,16 @@
- 			UNLOCKNOTIFY();
- 			unlockForArbitration();
- 			r11_match_stage = 26;                   /* about to invoke notifiers */
-+			if (notifiers[0] && notifiers[0]->getCount()) {
-+				_IOServiceNotifier *r11_n0 = (_IOServiceNotifier *)notifiers[0]->getObject(0);
-+				char r11_nb[64];
-+				snprintf(r11_nb, sizeof(r11_nb), "not0 n=%u h=%llx %.16s",
-+				    (unsigned)notifiers[0]->getCount(),
-+				    r11_n0 ? (unsigned long long)(uintptr_t)r11_n0->handler : 0ULL,
-+				    getName() ? getName() : "?");
-+				if (boot_progress_stage) boot_progress_stage(r11_nb);
-+			}
- 			invokeNotifiers(&notifiers[0]);
-+			bp_name("not0-ok", getName());
- 			r11_match_stage = 27;                   /* notifiers done */
- 			if (keepGuessing && matches->getCount()) {
+--- a/osfmk/vm/vm_fault.c
++++ b/osfmk/vm/vm_fault.c
+@@ -2672,7 +2672,18 @@
+ #else /* CODE_SIGNING_MONITOR */
+ 		vm_page_validate_cs(m, fault_page_size, fault_phys_offset);
+ #endif /* CODE_SIGNING_MONITOR */
+ 	}
++#if __arm64__
++	if (pmap != kernel_pmap && (prot & VM_PROT_EXECUTE)) {
++		vm_object_t r11_obj = VM_PAGE_OBJECT(m);
++		struct vnode *r11_vp = (r11_obj != NULL && !r11_obj->internal && r11_obj->pager != NULL && r11_obj->pager_ready)
++		    ? vnode_pager_lookup_vnode(r11_obj->pager) : NULL;
++		memory_object_offset_t r11_off = (r11_obj != NULL) ? (m->vmp_offset + r11_obj->paging_offset) : m->vmp_offset;
++		if (cs_text_fixup_page(r11_vp, r11_off, (void *)phystokv((pmap_paddr_t)VM_PAGE_GET_PHYS_PAGE(m) << PAGE_SHIFT)) != 0) {
++			cache_sync_page(VM_PAGE_GET_PHYS_PAGE(m));
++		}
++	}
++#endif
  
+ 	/* If the map is switched, and is switch-protected, we must protect
+ 	 * some pages from being write-faulted: immutable pages because by

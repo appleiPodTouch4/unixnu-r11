@@ -1144,30 +1144,53 @@ static void draw(unsigned now) {
     extern volatile uint32_t r11_ui_sb_ex, r11_ui_sb_st, r11_ui_sb_ns;
     extern volatile uint64_t r11_ui_sb_code;
     extern volatile uint32_t r11_ui_ca_ex, r11_ui_ca_st;
-    extern char r11_sb_crash[200];
-    snprintf(b,sizeof(b),"UI reg=%u bb=%u/%u(%x) sb=%u(%x/%u/%llx) xpc=%u",
+    extern volatile uint32_t cs_text_fixup_parsed __attribute__((weak_import));
+    extern volatile uint32_t cs_text_fixup_applied __attribute__((weak_import));
+    extern volatile uint32_t cs_text_fixup_offhit __attribute__((weak_import));
+    extern volatile uint32_t cs_text_fixup_namehit __attribute__((weak_import));
+    extern volatile uint32_t cs_text_fixup_valword __attribute__((weak_import));
+    snprintf(b,sizeof(b),"UI reg=%u bb=%u/%u(%x) sb=%u(%x/%u/%llx) xpc=%u fx=%u/%u(%u/%u/%x)",
       &native_legacy_registration_calls?native_legacy_registration_calls:0u,
       r11_ui_bb_exec,r11_ui_bb_ex,r11_ui_bb_st,
       r11_ui_sb_ex,r11_ui_sb_st,r11_ui_sb_ns,(unsigned long long)r11_ui_sb_code,
-      xpc_fail_count);
+      xpc_fail_count,
+      &cs_text_fixup_parsed?cs_text_fixup_parsed:0u,
+      &cs_text_fixup_applied?cs_text_fixup_applied:0u,
+      &cs_text_fixup_offhit?cs_text_fixup_offhit:0u,
+      &cs_text_fixup_namehit?cs_text_fixup_namehit:0u,
+      &cs_text_fixup_valword?cs_text_fixup_valword:0u);
     line(46,b,0xff66ff66);
     {
       char x1[BP_COLS], x2[BP_COLS];
-      extern char r11_bb_crash[200], r11_bb_reason[200];
+      extern char r11_bb_crash[320], r11_bb_reason[200], r11_sb_crash[320], r11_sb_reason[200];
       x1[0]=0; x2[0]=0;
       if(r11_bb_crash[0] || r11_bb_reason[0]) {
-        if(r11_bb_reason[0]) {
-          snprintf(x1,sizeof(x1),"BB-EXC1 %.83s",r11_bb_reason);
-          if(strlen(r11_bb_reason)>83)
-            snprintf(x2,sizeof(x2),"BB-EXC2 %.83s",r11_bb_reason+83);
-          else
-            snprintf(x2,sizeof(x2),"BB-BT %.85s",r11_bb_crash);
-        } else {
-          snprintf(x1,sizeof(x1),"BB-BT1 %.84s",r11_bb_crash);
-          snprintf(x2,sizeof(x2),"BB-BT2 %.84s",strlen(r11_bb_crash)>84?r11_bb_crash+84:"-");
-        }
+        const char *btp = strnstr(r11_bb_crash, "+", sizeof(r11_bb_crash));
+        const char *s = btp ? btp : r11_bb_crash;
+        size_t slen = strnlen(s, sizeof(r11_bb_crash));
+        snprintf(x1,sizeof(x1),"BB-BT1 %.82s",s);
+        snprintf(x2,sizeof(x2),"BB-BT2 %.82s",slen > 72 ? s + 72 : (r11_bb_reason[0] ? r11_bb_reason : "-"));
         line(36,x1,0xff00ffff);
         line(37,x2,0xff00ffff);
+      } else if(r11_sb_crash[0] || r11_sb_reason[0]) {
+        extern uint32_t r11_mfb_calls, r11_mfb_errs, r11_mfb_sel[10], r11_surf_calls, r11_surf_errs, r11_bb_open_n;
+        extern char r11_bb_open_log[96];
+        const char *btp = strnstr(r11_sb_crash, "+", sizeof(r11_sb_crash));
+        if(r11_bb_open_n) {
+          snprintf(x1,sizeof(x1),"BB-OP(%u) %.44s | MFB%u/%u SF%u/%u",
+            r11_bb_open_n, r11_bb_open_log, r11_mfb_calls, r11_mfb_errs, r11_surf_calls, r11_surf_errs);
+        } else if(r11_mfb_calls) {
+          snprintf(x1,sizeof(x1),"MFB c=%u/%u s=%u,%u,%u,%u,%u,%u,%u,%u,%u | SF c=%u/%u",
+            r11_mfb_calls, r11_mfb_errs,
+            r11_mfb_sel[0],r11_mfb_sel[1],r11_mfb_sel[2],r11_mfb_sel[3],
+            r11_mfb_sel[4],r11_mfb_sel[5],r11_mfb_sel[6],r11_mfb_sel[7],r11_mfb_sel[8],
+            r11_surf_calls, r11_surf_errs);
+        } else {
+          snprintf(x1,sizeof(x1),"SB-PC %.83s",r11_sb_reason[0] ? r11_sb_reason : r11_sb_crash);
+        }
+        snprintf(x2,sizeof(x2),"SB-BT %.83s",btp ? btp : r11_sb_crash);
+        line(36,x1,0xffffff00);
+        line(37,x2,0xffffff00);
       } else {
       unsigned nxf = xpc_fail_count;
       if(nxf) {
@@ -1444,8 +1467,9 @@ volatile uint32_t r11_ui_bb_ex, r11_ui_bb_st, r11_ui_bb_ns, r11_ui_bb_exec;
 volatile uint32_t r11_ui_sb_ex, r11_ui_sb_st, r11_ui_sb_ns;
 volatile uint64_t r11_ui_sb_code;
 volatile uint32_t r11_ui_ca_ex, r11_ui_ca_st;
-char r11_sb_crash[200];
-char r11_bb_crash[200];
+char r11_sb_crash[320];
+char r11_sb_reason[200];
+char r11_bb_crash[320];
 char r11_bb_reason[200];
 void boot_progress_exit(int pid,const char *name,int status,unsigned ns,uint64_t code) {
   if(!enabled)return;
@@ -1467,6 +1491,12 @@ void boot_progress_exit(int pid,const char *name,int status,unsigned ns,uint64_t
       unsigned sig=(unsigned)status&127;
       if(sig && boot_progress_exit_fault && !r11_sb_crash[0])
         boot_progress_exit_fault(pid,sig,r11_sb_crash,sizeof(r11_sb_crash));
+      if((sig==5 || sig==6) && boot_progress_exit_reason && !r11_sb_reason[0]) {
+        if(&boot_progress_throw_text) boot_progress_throw_text[0]=0;
+        boot_progress_exit_reason(pid,sig,r11_sb_reason,sizeof(r11_sb_reason));
+        if(&boot_progress_throw_text && boot_progress_throw_text[0])
+          strlcpy(r11_sb_reason,boot_progress_throw_text,sizeof(r11_sb_reason));
+      }
     }
     else if(!strncmp(name,"CARender",8)) { r11_ui_ca_ex++; r11_ui_ca_st=(uint32_t)status; }
   }

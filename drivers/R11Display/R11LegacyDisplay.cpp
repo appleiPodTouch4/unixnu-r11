@@ -245,7 +245,9 @@ public:
         unsigned enabled = 0;
         PE_parse_boot_argn("offline-legacy-register", &enabled, sizeof(enabled));
         if (enabled != 1) native_legacy_backend_guard(84, this, __builtin_return_address(0));
-        if (primary) native_legacy_set_refresh_properties(this);
+        unsigned hz = 0;
+        PE_parse_boot_argn("sheng-vsync", &hz, sizeof(hz));
+        if (primary && hz > 60 && hz <= 240) native_legacy_set_refresh_properties(this);
         IOService::registerService(options);
         native_legacy_registration_observed(this);
     }

@@ -508,6 +508,7 @@ void native_legacy_display_late_probe(void) {
         if (dtSetBytes(nub, "device_type", type, sizeof(type))) {
             dtSetCStr(nub, "name", "disp0");
             dtSetCStr(nub, "compatible", "r11,boot-framebuffer");
+            dtSetU32(nub, "dot-pitch", 401);
             nub->setName("disp0", gIODTPlane);
             native_legacy_dt_attached = nub->attachToParent(armIo, gIODTPlane) ? 1 : 0;
         }

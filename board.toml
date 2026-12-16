@@ -127,6 +127,10 @@ size_mib = 64
 loader = "firmware"
 title = "Boot"
 dram_size = "0xFE4C0000"      # must equal the /memory reg in dts/r11.dts
+text_fixups = [
+  "backboardd,1d840,1f2003d5e0857058,26000014e0857058",
+  "backboardd,7f904,1f2003d580963f58,8500001480963f58",
+]
 kernel_args = [
   # "r11-skip-match=1",   # diagnostic only: skipping IOKit matching stalls the boot earlier (vm_set_redirections)
   # "r11-block=1",   # the wayne driver is gated by wayne-block=; the glue ignores it
