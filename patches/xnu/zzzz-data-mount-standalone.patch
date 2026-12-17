@@ -1324,7 +1324,7 @@ index bcbb026..d5029d9 100644
  #endif
  	native_owner_data_seed_base = base;
  	native_owner_data_seed_size = size;
-@@ -7775,8 +8195,183 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+@@ -7775,8 +8195,206 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
  	    (error = copyout("/private/var", request.path, 13)) ||
  	    (error = copyout(device_path, spec, strlen(device_path) + 1)) ||
  	    (error = copyout(payload, request.data, sizeof(payload)))) goto done;
@@ -1396,6 +1396,29 @@ index bcbb026..d5029d9 100644
 +		uint64_t ram_vaddr = 0;
 +		if (base >= gPhysBase && size <= gPhysSize && (base - gPhysBase) <= (gPhysSize - size)) {
 +			ram_vaddr = (uint64_t)(uintptr_t)ml_static_ptovirt(base);
++		}
++		if (ram_vaddr && size >= 16 && memcmp((const void *)(uintptr_t)ram_vaddr, "R11S", 4) == 0) {
++			uint32_t hdr[4];
++			memcpy(hdr, (const void *)(uintptr_t)ram_vaddr, 16);
++			uint64_t total_bytes = (uint64_t)hdr[1] << 20;
++			uint32_t page_count = hdr[2];
++			vm_offset_t dst = 0;
++			if (total_bytes >= (4ull << 20) && total_bytes <= (256ull << 20) &&
++			    16ull + (uint64_t)page_count * 4100ull <= size &&
++			    kmem_alloc(kernel_map, &dst, (vm_size_t)total_bytes,
++			        KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_FILE) == KERN_SUCCESS) {
++				const uint8_t *r11_sp = (const uint8_t *)(uintptr_t)ram_vaddr + 16;
++				for (uint32_t r11_i = 0; r11_i < page_count; r11_i++) {
++					uint32_t idx = 0;
++					memcpy(&idx, r11_sp, 4);
++					if (((uint64_t)idx + 1ull) * 4096ull <= total_bytes) {
++						memcpy((void *)(dst + (uint64_t)idx * 4096ull), r11_sp + 4, 4096);
++					}
++					r11_sp += 4100;
++				}
++				ram_vaddr = (uint64_t)dst;
++				size = total_bytes;
++			}
 +		}
 +		/* Phase 1: publish all three APFS volumes while devfs is untouched */
 +		r11_block_late_probe();
@@ -1508,7 +1531,7 @@ index bcbb026..d5029d9 100644
  	if (error) goto done;
  	native_owner_data_stage = 3;
  	error = vnode_lookup("/private/var", 0, &data_root, vfs_context_current());
-@@ -7795,6 +8294,28 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+@@ -7795,6 +8413,28 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
  done:
  	if (data_root) vnode_put(data_root);
  	native_owner_data_status = error;
@@ -1537,7 +1560,7 @@ index bcbb026..d5029d9 100644
  	return error;
  }
  #endif
-@@ -7940,8 +8478,16 @@ load_init_program(proc_t p)
+@@ -7940,8 +8580,16 @@ load_init_program(proc_t p)
  	if (cache_error) panic("offline owner SystemOS mount failed: %d", cache_error);
  #endif
  #if defined(XNU_OWNER_DATA_MOUNT) && XNU_OWNER_DATA_MOUNT
@@ -1811,7 +1834,7 @@ index 1aa5bad..81362e8 100644
  int
  vfs_mountroot(void)
  {
-@@ -1238,6 +1246,36 @@ vfs_mountroot(void)
+@@ -1238,6 +1247,36 @@ vfs_mountroot(void)
  		extern void boot_progress_stage(const char *text) __attribute__((weak));
  		static int emmc_state = -2;     /* -2: not tried yet */
  		static dev_t emmc_dev = 0;
@@ -1848,7 +1871,7 @@ index 1aa5bad..81362e8 100644
  
  		if (emmc_state == -2) {
  			emmc_state = qcom_emmc_rootdev(&emmc_dev);
-@@ -1253,12 +1291,19 @@ vfs_mountroot(void)
+@@ -1253,12 +1292,19 @@ vfs_mountroot(void)
  		}
  		if (emmc_state != 0) {
  			/*
@@ -1873,7 +1896,7 @@ index 1aa5bad..81362e8 100644
  			return ENXIO;
  		}
  		if (emmc_state == 0) {
-@@ -1268,6 +1313,27 @@ vfs_mountroot(void)
+@@ -1268,6 +1314,27 @@ vfs_mountroot(void)
  			 * different/stale rootdev that has no open handler. */
  			rootdev = emmc_dev;
  			printf("R11 eMMC: rootdev forced <- 0x%x\n", (unsigned)rootdev);
@@ -1901,7 +1924,7 @@ index 1aa5bad..81362e8 100644
  			if (boot_progress_stage != NULL) {
  				snprintf(stage, sizeof(stage), "eMMC rootdev <- 0x%x",
  				    (unsigned)rootdev);
-@@ -1276,6 +1342,7 @@ vfs_mountroot(void)
+@@ -1276,6 +1343,7 @@ vfs_mountroot(void)
  		}
  	}
  
@@ -1909,7 +1932,7 @@ index 1aa5bad..81362e8 100644
  	/*
  	 * Reset any prior "unmounting everything" state.  This handles the
  	 * situation where mount root and then unmountall and re-mountroot
-@@ -1306,7 +1373,17 @@ vfs_mountroot(void)
+@@ -1306,7 +1374,17 @@ vfs_mountroot(void)
  	 */
  	bdevvp_rootvp = rootvp;
  
@@ -1927,7 +1950,7 @@ index 1aa5bad..81362e8 100644
  		if (vfsp->vfc_mountroot == NULL
  		    && !ISSET(vfsp->vfc_vfsflags, VFC_VFSCANMOUNTROOT)) {
  			continue;
-@@ -1320,6 +1393,20 @@ vfs_mountroot(void)
+@@ -1320,6 +1398,20 @@ vfs_mountroot(void)
  		} else {
  			error = VFS_MOUNT(mp, rootvp, 0, ctx);
  		}

@@ -419,7 +419,7 @@
  	 * some pages from being write-faulted: immutable pages because by
 --- a/osfmk/ipc/mach_msg.c
 +++ b/osfmk/ipc/mach_msg.c
-@@ -120,6 +120,45 @@
+@@ -120,6 +120,72 @@
  #define offsetof(type, member)  ((size_t)(&((type *)0)->member))
  #endif /* offsetof */
  
@@ -431,6 +431,33 @@
 +static uintptr_t r11_bb_wait_th = 0, r11_sb_wait_th = 0;
 +uint32_t r11_sb_cas_tx = 0, r11_bb_cas_rx = 0, r11_bb_cas_tx = 0, r11_sb_cas_rx = 0;
 +uint32_t r11_sb_ca_n = 0, r11_sb_ca_last = 0, r11_bb_ca_rx = 0;
++uint32_t r11_sb_msg_tx = 0, r11_sb_msg_rx = 0, r11_sb_last_mid = 0;
++char r11_sb_svc[3][32];
++static void
++r11_note_sb_svc(mach_vm_address_t addr, mach_msg_size_t sz)
++{
++	if (!addr || sz < 32 || sz > 2048) return;
++	char buf[384];
++	size_t n = sz < sizeof(buf) ? (size_t)sz : sizeof(buf);
++	if (copyin((user_addr_t)addr, buf, n) != 0) return;
++	for (size_t i = 0; i + 14 <= n; i++) {
++		if (buf[i] == 'c' && memcmp(buf + i, "com.apple.", 10) == 0) {
++			const char *s = buf + i + 10;
++			size_t len = 0;
++			while (i + 10 + len < n && len < 30 && s[len] >= 0x21 && s[len] <= 0x7e) len++;
++			if (len >= 3) {
++				char tmp[32];
++				memcpy(tmp, s, len); tmp[len] = 0;
++				if (strncmp(tmp, r11_sb_svc[0], 31) != 0) {
++					memcpy(r11_sb_svc[2], r11_sb_svc[1], 32);
++					memcpy(r11_sb_svc[1], r11_sb_svc[0], 32);
++					memcpy(r11_sb_svc[0], tmp, 32);
++				}
++				return;
++			}
++		}
++	}
++}
 +uint32_t r11_sb_cas_rc = 0, r11_sb_cas_sz = 0, r11_sb_cas_bits = 0;
 +static uint32_t
 +r11_xpc_u64_after(const char *buf, size_t n, const char *key, size_t klen)
@@ -465,7 +492,7 @@
  /*
   * Forward declarations - kernel internal routines
   */
-@@ -354,10 +393,50 @@
+@@ -354,10 +420,57 @@
  			*oqos = kmsg->ikm_qos_override;
  		}
  		ipc_kmsg_add_trailer(kmsg, space, option64, self, seqno, FALSE, context);
@@ -493,6 +520,13 @@
 +				if (is_bb_r) { r11_bb_bs_rbits = r11_mbits; r11_bb_bs_rerr = rerr; }
 +				else { r11_sb_bs_rbits = r11_mbits; r11_sb_bs_rerr = rerr; }
 +			}
++			{
++				struct proc *r11_rp = current_proc();
++				const char *r11_rpn = r11_rp ? proc_name_address(r11_rp) : NULL;
++				if (r11_rpn && r11_rpn[0] == 'S' && strncmp(r11_rpn, "SpringBoard", 11) == 0) {
++					os_atomic_inc(&r11_sb_msg_rx, relaxed);
++				}
++			}
 +			if (r11_mid >= 40000 && r11_mid < 41000) {
 +				struct proc *r11_p = current_proc();
 +				const char *r11_pn = r11_p ? proc_name_address(r11_p) : NULL;
@@ -516,7 +550,7 @@
  	}
  
  	if (sizep) {
-@@ -835,6 +914,35 @@
+@@ -835,6 +948,40 @@
  	if (mr != MACH_MSG_SUCCESS) {
  		return mr;
  	}
@@ -529,6 +563,11 @@
 +			if (is_sb || is_bb) {
 +				mach_msg_id_t r11_mid = ikm_header(kmsg)->msgh_id;
 +				uint32_t r11_rtn = 0;
++				if (is_sb) {
++					os_atomic_inc(&r11_sb_msg_tx, relaxed);
++					r11_sb_last_mid = (uint32_t)r11_mid;
++					r11_note_sb_svc(msg_addr, msg_send_size);
++				}
 +				if (is_sb && r11_mid >= 40000 && r11_mid < 41000) {
 +					os_atomic_inc(&r11_sb_ca_n, relaxed);
 +					r11_sb_ca_last = (uint32_t)r11_mid;
