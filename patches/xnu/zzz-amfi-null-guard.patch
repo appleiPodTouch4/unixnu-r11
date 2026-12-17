@@ -239,8 +239,8 @@
  #endif // __clang_analyzer__
  
 +extern "C" {
-+uint32_t r11_mfb_calls, r11_mfb_errs, r11_mfb_sel[10];
-+int32_t r11_mfb_rc[10];
++uint32_t r11_mfb_calls, r11_mfb_errs, r11_mfb_sel[16];
++int32_t r11_mfb_rc[16];
 +uint32_t r11_surf_calls, r11_surf_errs;
 +uint32_t r11_bb_open_n;
 +char r11_bb_open_log[96];
@@ -307,6 +307,24 @@
 +	}
  
  	kern_return_t ret = amfi->OSEntitlements.copyEntitlementAsOSObjectWithProc(
+@@ -1747,14 +1747,17 @@
+ 		uc = owner->uc;
+ 		queue_remove(taskque, owner, IOUserClientOwner *, taskLink);
++		uintptr_t r11_uvt = uc ? *(const uintptr_t *)uc : 0;
++		if (r11_uvt >= 0xfffffff004000000ULL && r11_uvt < 0xfffffff010000000ULL) {
+ 		queue_remove(&uc->owners, owner, IOUserClientOwner *, ucLink);
+ 		if (queue_empty(&uc->owners)) {
+ 			uc->retain();
+ 			IOLog("destroying out of band connect for %s\n", uc->getName());
+ 			// now using the uc queue head as a singly linked queue,
+ 			// leaving .next as NULL to mark it empty
+ 			uc->owners.next = NULL;
+ 			uc->owners.prev = (queue_entry_t) dead;
+ 			dead = uc;
+ 		}
++		}
+ 		IOFreeType(owner, IOUserClientOwner);
+ 	}
 @@ -4355,6 +4355,22 @@
  		}
  #endif
@@ -351,7 +369,7 @@
 +		if (ret != kIOReturnSuccess) {
 +			OSIncrementAtomic((SInt32 *)&r11_mfb_errs);
 +		}
-+		if (c < 10) {
++		if (c < 16) {
 +			r11_mfb_sel[c] = selector;
 +			r11_mfb_rc[c] = (int32_t)ret;
 +		}
@@ -401,7 +419,7 @@
  	 * some pages from being write-faulted: immutable pages because by
 --- a/osfmk/ipc/mach_msg.c
 +++ b/osfmk/ipc/mach_msg.c
-@@ -120,6 +120,44 @@
+@@ -120,6 +120,45 @@
  #define offsetof(type, member)  ((size_t)(&((type *)0)->member))
  #endif /* offsetof */
  
@@ -412,6 +430,7 @@
 +uint32_t r11_sb_bs_rtn = 0, r11_sb_bs_rerr = 0xffffffffu, r11_sb_bs_rbits = 0;
 +static uintptr_t r11_bb_wait_th = 0, r11_sb_wait_th = 0;
 +uint32_t r11_sb_cas_tx = 0, r11_bb_cas_rx = 0, r11_bb_cas_tx = 0, r11_sb_cas_rx = 0;
++uint32_t r11_sb_ca_n = 0, r11_sb_ca_last = 0, r11_bb_ca_rx = 0;
 +uint32_t r11_sb_cas_rc = 0, r11_sb_cas_sz = 0, r11_sb_cas_bits = 0;
 +static uint32_t
 +r11_xpc_u64_after(const char *buf, size_t n, const char *key, size_t klen)
@@ -446,7 +465,7 @@
  /*
   * Forward declarations - kernel internal routines
   */
-@@ -354,10 +392,49 @@
+@@ -354,10 +393,50 @@
  			*oqos = kmsg->ikm_qos_override;
  		}
  		ipc_kmsg_add_trailer(kmsg, space, option64, self, seqno, FALSE, context);
@@ -474,11 +493,12 @@
 +				if (is_bb_r) { r11_bb_bs_rbits = r11_mbits; r11_bb_bs_rerr = rerr; }
 +				else { r11_sb_bs_rbits = r11_mbits; r11_sb_bs_rerr = rerr; }
 +			}
-+			if (r11_mid == 40231 || r11_mid == 40331) {
++			if (r11_mid >= 40000 && r11_mid < 41000) {
 +				struct proc *r11_p = current_proc();
 +				const char *r11_pn = r11_p ? proc_name_address(r11_p) : NULL;
-+				if (r11_mid == 40231 && r11_pn && strncmp(r11_pn, "backboardd", 10) == 0) {
-+					os_atomic_inc(&r11_bb_cas_rx, relaxed);
++				if (r11_pn && strncmp(r11_pn, "backboardd", 10) == 0) {
++					os_atomic_inc(&r11_bb_ca_rx, relaxed);
++					if (r11_mid == 40231) os_atomic_inc(&r11_bb_cas_rx, relaxed);
 +				} else if (r11_mid == 40331 && r11_pn && strncmp(r11_pn, "SpringBoard", 11) == 0) {
 +					os_atomic_inc(&r11_sb_cas_rx, relaxed);
 +					r11_sb_cas_sz = r11_msz;
@@ -496,7 +516,7 @@
  	}
  
  	if (sizep) {
-@@ -835,6 +912,31 @@
+@@ -835,6 +914,35 @@
  	if (mr != MACH_MSG_SUCCESS) {
  		return mr;
  	}
@@ -509,7 +529,11 @@
 +			if (is_sb || is_bb) {
 +				mach_msg_id_t r11_mid = ikm_header(kmsg)->msgh_id;
 +				uint32_t r11_rtn = 0;
-+				if (is_sb && r11_mid == 40231) os_atomic_inc(&r11_sb_cas_tx, relaxed);
++				if (is_sb && r11_mid >= 40000 && r11_mid < 41000) {
++					os_atomic_inc(&r11_sb_ca_n, relaxed);
++					r11_sb_ca_last = (uint32_t)r11_mid;
++					if (r11_mid == 40231) os_atomic_inc(&r11_sb_cas_tx, relaxed);
++				}
 +				else if (is_bb && r11_mid == 40331) os_atomic_inc(&r11_bb_cas_tx, relaxed);
 +				else if (r11_has_cars(msg_addr, msg_send_size, &r11_rtn)) {
 +					if (is_sb) {

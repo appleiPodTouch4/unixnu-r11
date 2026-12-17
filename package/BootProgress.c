@@ -1193,28 +1193,43 @@ static void draw(unsigned now) {
         line(36,x1,0xff00ffff);
         line(37,x2,0xff00ffff);
       } else {
-        extern uint32_t r11_mfb_calls, r11_mfb_errs, r11_surf_calls, r11_surf_errs;
+        extern uint32_t r11_mfb_calls, r11_mfb_errs, r11_mfb_sel[16], r11_surf_calls, r11_surf_errs;
+        extern int32_t r11_mfb_rc[16];
         extern uint32_t r11_bb_bs_tx __attribute__((weak_import));
         extern uint32_t r11_sb_bs_tx __attribute__((weak_import));
-        extern uint32_t r11_bb_bs_rtn __attribute__((weak_import));
         extern uint32_t r11_bb_bs_rerr __attribute__((weak_import));
         extern uint32_t r11_bb_bs_rbits __attribute__((weak_import));
-        extern uint32_t r11_sb_bs_rtn __attribute__((weak_import));
         extern uint32_t r11_sb_bs_rerr __attribute__((weak_import));
         extern uint32_t r11_sb_bs_rbits __attribute__((weak_import));
         extern uint32_t r11_sb_cas_tx __attribute__((weak_import));
         extern uint32_t r11_sb_cas_rx __attribute__((weak_import));
+        extern uint32_t r11_sb_ca_n __attribute__((weak_import));
+        extern uint32_t r11_sb_ca_last __attribute__((weak_import));
+        extern uint32_t r11_bb_ca_rx __attribute__((weak_import));
         if(r11_sb_crash[0] || r11_sb_reason[0] || (&r11_bb_bs_tx && r11_bb_bs_tx) || (&r11_sb_bs_tx && r11_sb_bs_tx) || r11_mfb_calls || r11_surf_calls) {
           const char *btp = strnstr(r11_sb_crash, "+", sizeof(r11_sb_crash));
-          snprintf(x1,sizeof(x1),"CAS bs=%u/%u bb(e=%u b=%x) sb(e=%u b=%x) tx=%u/%u",
-            &r11_bb_bs_tx?r11_bb_bs_tx:0u, &r11_sb_bs_tx?r11_sb_bs_tx:0u,
-            &r11_bb_bs_rerr?r11_bb_bs_rerr:0u, &r11_bb_bs_rbits?r11_bb_bs_rbits:0u,
-            &r11_sb_bs_rerr?r11_sb_bs_rerr:0u, &r11_sb_bs_rbits?r11_sb_bs_rbits:0u,
-            &r11_sb_cas_tx?r11_sb_cas_tx:0u, &r11_sb_cas_rx?r11_sb_cas_rx:0u);
-          if(r11_sb_crash[0] || r11_sb_reason[0])
+          if(r11_sb_crash[0] || r11_sb_reason[0]) {
+            snprintf(x1,sizeof(x1),"CAS bs=%u/%u bb(e=%u b=%x) sb(e=%u b=%x) tx=%u/%u",
+              &r11_bb_bs_tx?r11_bb_bs_tx:0u, &r11_sb_bs_tx?r11_sb_bs_tx:0u,
+              &r11_bb_bs_rerr?r11_bb_bs_rerr:0u, &r11_bb_bs_rbits?r11_bb_bs_rbits:0u,
+              &r11_sb_bs_rerr?r11_sb_bs_rerr:0u, &r11_sb_bs_rbits?r11_sb_bs_rbits:0u,
+              &r11_sb_cas_tx?r11_sb_cas_tx:0u, &r11_sb_cas_rx?r11_sb_cas_rx:0u);
             snprintf(x2,sizeof(x2),"SB-BT %.83s",btp ? btp : r11_sb_crash);
-          else
-            snprintf(x2,sizeof(x2),"OK! MFB=%u/%u SF=%u/%u",r11_mfb_calls,r11_mfb_errs,r11_surf_calls,r11_surf_errs);
+          } else {
+            snprintf(x1,sizeof(x1),"CA sb=%u(last=%u) brx=%u bs=%u/%u tx=%u/%u | SF=%u/%u MFB=%u/%u",
+              &r11_sb_ca_n?r11_sb_ca_n:0u, &r11_sb_ca_last?r11_sb_ca_last:0u,
+              &r11_bb_ca_rx?r11_bb_ca_rx:0u, &r11_bb_bs_tx?r11_bb_bs_tx:0u, &r11_sb_bs_tx?r11_sb_bs_tx:0u,
+              &r11_sb_cas_tx?r11_sb_cas_tx:0u, &r11_sb_cas_rx?r11_sb_cas_rx:0u,
+              r11_surf_calls,r11_surf_errs,r11_mfb_calls,r11_mfb_errs);
+            snprintf(x2,sizeof(x2),"MFB9-15 %u:%x %u:%x %u:%x %u:%x %u:%x %u:%x %u:%x",
+              r11_mfb_sel[9],(unsigned)r11_mfb_rc[9]&0xfffu,
+              r11_mfb_sel[10],(unsigned)r11_mfb_rc[10]&0xfffu,
+              r11_mfb_sel[11],(unsigned)r11_mfb_rc[11]&0xfffu,
+              r11_mfb_sel[12],(unsigned)r11_mfb_rc[12]&0xfffu,
+              r11_mfb_sel[13],(unsigned)r11_mfb_rc[13]&0xfffu,
+              r11_mfb_sel[14],(unsigned)r11_mfb_rc[14]&0xfffu,
+              r11_mfb_sel[15],(unsigned)r11_mfb_rc[15]&0xfffu);
+          }
           line(36,x1,r11_sb_crash[0]?0xffffff00:0xff00ff88);
           line(37,x2,r11_sb_crash[0]?0xffffff00:0xff00ff88);
         } else {
