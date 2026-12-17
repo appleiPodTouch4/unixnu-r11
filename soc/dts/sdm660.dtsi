@@ -104,10 +104,10 @@
 
     arch-timer {
         compatible = "arm,armv8-timer";
-        interrupts = <1 13 0xf08>,
-                     <1 14 0xf08>,
-                     <1 11 0xf08>,
-                     <1 10 0xf08>;
+        interrupts = <1 1 0xf08>,
+                     <1 2 0xf08>,
+                     <1 3 0xf08>,
+                     <1 0 0xf08>;
         clock-frequency = <19200000>;
         unixnu,adt-name = "timer";
     };

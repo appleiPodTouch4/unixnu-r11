@@ -1,0 +1,377 @@
+# Speed up eMMC PIO reads on OPPO R11 (SDM660) in inherited 8-bit HS400 mode:
+# - Replace per-sector CMD17 + per-word timeout_ns() polling with multi-block
+#   CMD18 + AUTO_CMD12 (up to 128 blocks / 64 KiB per transfer) and per-block
+#   BUF_RDY polling with a tight 4-way unrolled 128-word FIFO drain.
+# - Automatically reset DAT/CMD and fall back to single-block CMD17 on any
+#   multi-block error.
+# - Export r11_emmc_rd_bytes, r11_emmc_rd_ticks, r11_emmc_c18_ok, r11_emmc_c18_fb
+#   for live MB/s telemetry on the BootProgress panel.
+--- a/bsd/dev/qcom_emmc.c
++++ b/bsd/dev/qcom_emmc.c
+@@ -889,5 +889,11 @@
+ 
+ static int gpt_read_one(uint64_t lba, uint8_t *buf);
++static int gpt_read_multi(uint64_t lba, uint32_t n, uint8_t *buf);
++volatile uint64_t r11_emmc_rd_bytes = 0;
++volatile uint64_t r11_emmc_rd_ticks = 0;
++volatile uint32_t r11_emmc_c18_ok = 0;
++volatile uint32_t r11_emmc_c18_fb = 0;
++volatile uint32_t r11_emmc_gcc_cfg = 0;
+ 
+ /* Read count 512-byte blocks at lba into buf. Also called by the block driver. */
+ int
+@@ -912,14 +918,31 @@
+ 			    value) ? 0 : 1;
+ 		}
+ 		if (force_pio) {
+-			while (count--) {
+-				error = gpt_read_one(lba, buf);
++			uint64_t t0 = mach_absolute_time();
++			uint32_t total = count;
++			while (count > 0) {
++				uint32_t n = count > 128u ? 128u : count;
++				if (n > 1) {
++					error = gpt_read_multi(lba, n, buf);
++					if (error == 0) {
++						r11_emmc_c18_ok++;
++						lba += n;
++						buf += (uint64_t)n * EMMC_BLOCK;
++						count -= n;
++						continue;
++					}
++					r11_emmc_c18_fb++;
++				}
++				error = gpt_read_one(lba, buf);
+ 				if (error) {
+ 					return error;
+ 				}
+ 				lba++;
+ 				buf += EMMC_BLOCK;
++				count--;
+ 			}
++			r11_emmc_rd_bytes += (uint64_t)total * EMMC_BLOCK;
++			r11_emmc_rd_ticks += (mach_absolute_time() - t0);
+ 			return 0;
+ 		}
+ 	}
+@@ -994,6 +1017,83 @@
+ }
+ 
+ static int
++gpt_read_multi(uint64_t lba, uint32_t n, uint8_t *buf)
++{
++	uint64_t deadline = timeout_ns(CMD_TIMEOUT_NS);
++	uint32_t s;
++
++	if (emmc_wait(SDHCI_CMD_INHIBIT, 0, deadline) ||
++	    emmc_wait(SDHCI_DATA_INHIBIT, 0, deadline)) {
++		return EIO;
++	}
++	hc_wr(SDHCI_INT_STATUS, 0xffffffffu);
++	hc_wr16(SDHCI_BLOCK_SIZE, EMMC_BLOCK);
++	if (su.v4) {
++		hc_wr(SDHCI_DMA_ADDRESS, n);
++	} else {
++		hc_wr16(SDHCI_BLOCK_COUNT, (uint16_t)n);
++	}
++	hc_wr16(SDHCI_TRANSFER_MODE,
++	    SDHCI_TM_READ | SDHCI_TM_BLKCNT_EN | SDHCI_TM_MULTI | SDHCI_TM_AUTO_CMD12);
++	hc_wr(SDHCI_ARGUMENT, (uint32_t)lba);
++	hc_wr16(SDHCI_COMMAND, SDHCI_CMD(18,
++	    SDHCI_CMD_RESP_R48 | SDHCI_CMD_CRC | SDHCI_CMD_INDEX | SDHCI_CMD_DATA));
++	while (1) {
++		s = hc_rd(SDHCI_INT_STATUS);
++		if (s & SDHCI_INT_ERROR) {
++			goto fail;
++		}
++		if (s & SDHCI_INT_CMD_COMPLETE) {
++			hc_wr(SDHCI_INT_STATUS, SDHCI_INT_CMD_COMPLETE);
++			break;
++		}
++		if (!wait_deadline(deadline)) {
++			goto fail;
++		}
++	}
++	for (uint32_t b = 0; b < n; b++) {
++		uint32_t *dst = (uint32_t *)(buf + (uint64_t)b * EMMC_BLOCK);
++		while (1) {
++			s = hc_rd(SDHCI_INT_STATUS);
++			if (s & SDHCI_INT_ERROR) {
++				goto fail;
++			}
++			if (s & SDHCI_INT_BUF_RDY) {
++				hc_wr(SDHCI_INT_STATUS, SDHCI_INT_BUF_RDY);
++				break;
++			}
++			if (!wait_deadline(deadline)) {
++				goto fail;
++			}
++		}
++		for (unsigned w = 0; w < EMMC_BLOCK / 4; w += 4) {
++			dst[w + 0] = hc_rd(SDHCI_BUFFER);
++			dst[w + 1] = hc_rd(SDHCI_BUFFER);
++			dst[w + 2] = hc_rd(SDHCI_BUFFER);
++			dst[w + 3] = hc_rd(SDHCI_BUFFER);
++		}
++	}
++	while (1) {
++		s = hc_rd(SDHCI_INT_STATUS);
++		if (s & SDHCI_INT_ERROR) {
++			goto fail;
++		}
++		if (s & SDHCI_INT_TX_COMPLETE) {
++			hc_wr(SDHCI_INT_STATUS, 0xffffffffu);
++			return 0;
++		}
++		if (!wait_deadline(deadline)) {
++			goto fail;
++		}
++	}
++fail:
++	hc_wr8(SDHCI_SOFTWARE_RESET, 0x06u);
++	for (unsigned i = 0; i < 10000 && (hc_rd8(SDHCI_SOFTWARE_RESET) & 0x06u); i++) {}
++	hc_wr(SDHCI_INT_STATUS, 0xffffffffu);
++	return EIO;
++}
++
++static int
+ gpt_read_one(uint64_t lba, uint8_t *buf)
+ {
+ 	uint64_t deadline = timeout_ns(CMD_TIMEOUT_NS);
+@@ -1011,20 +1111,34 @@
+ 	    SDHCI_CMD_RESP_R48 | SDHCI_CMD_CRC | SDHCI_CMD_INDEX | SDHCI_CMD_DATA));
+ 	while (1) {
+ 		s = hc_rd(SDHCI_INT_STATUS);
+-		if (s & SDHCI_INT_CMD_COMPLETE) break;
+ 		if (s & SDHCI_INT_ERROR) {
+ 			hc_wr(SDHCI_INT_STATUS, 0xffffffffu);
+ 			return EIO;
+ 		}
++		if (s & SDHCI_INT_CMD_COMPLETE) {
++			hc_wr(SDHCI_INT_STATUS, SDHCI_INT_CMD_COMPLETE);
++			break;
++		}
+ 		if (!wait_deadline(deadline)) return ETIMEDOUT;
+ 	}
+-	for (w = 0; w < EMMC_BLOCK / 4; w++) {
+-		uint64_t bw = timeout_ns(20ull * NSEC_PER_MSEC);
+-		while (!(hc_rd(SDHCI_PRESENT_STATE) & SDHCI_BUF_READ_EN)) {
+-			if (!wait_deadline(bw)) return ETIMEDOUT;
++	while (1) {
++		s = hc_rd(SDHCI_INT_STATUS);
++		if (s & SDHCI_INT_ERROR) {
++			hc_wr(SDHCI_INT_STATUS, 0xffffffffu);
++			return EIO;
+ 		}
+-		((uint32_t *)buf)[w] = hc_rd(SDHCI_BUFFER);
++		if (s & SDHCI_INT_BUF_RDY) {
++			hc_wr(SDHCI_INT_STATUS, SDHCI_INT_BUF_RDY);
++			break;
++		}
++		if (!wait_deadline(deadline)) return ETIMEDOUT;
++	}
++	for (w = 0; w < EMMC_BLOCK / 4; w += 4) {
++		((uint32_t *)buf)[w + 0] = hc_rd(SDHCI_BUFFER);
++		((uint32_t *)buf)[w + 1] = hc_rd(SDHCI_BUFFER);
++		((uint32_t *)buf)[w + 2] = hc_rd(SDHCI_BUFFER);
++		((uint32_t *)buf)[w + 3] = hc_rd(SDHCI_BUFFER);
+ 	}
+ 	hc_wr(SDHCI_INT_STATUS, 0xffffffffu);
+ 	return 0;
+ }
+@@ -1511,6 +1625,9 @@
+ 				hc_wr8(SDHCI_SOFTWARE_RESET, 0x02u);
+ 				delay(1000);
+ 				(void)emmc_cmd(0, 0xF0F0F0F0u, SDHCI_CMD_RESP_NONE, NULL, NULL, 0);
++				delay(5000);
++				(void)emmc_cmd(0, 0u, SDHCI_CMD_RESP_NONE, NULL, NULL, 0);
++				delay(5000);
+ 				if (!emmc_cmd(1, 0x40ff8080u, SDHCI_CMD_RESP_R48, r, NULL, 0)) {
+ 					pwr_mask |= (1u << v);
+ 					su.ocr = r[0];
+@@ -1553,4 +1670,7 @@
+ 	error = emmc_cmd(0, 0xF0F0F0F0u, SDHCI_CMD_RESP_NONE, NULL, NULL, 0);
++	delay(5000);
++	(void)emmc_cmd(0, 0u, SDHCI_CMD_RESP_NONE, NULL, NULL, 0);
++	delay(5000);
+ 	printf("R11 eMMC: cmd0 -> %d\n", error);
+ 	BP_STAGE(error ? "emmc: cmd0 err" : "emmc: cmd0 ok");
+ 
+@@ -2379,6 +2499,111 @@
+ 	return v;
+ }
+ 
++static int
++r11_gcc_set_cfg(vm_offset_t gcc, uint32_t new_cfg)
++{
++	hc_wr16(SDHCI_CLOCK_CONTROL, 0);
++	for (unsigned i = 0; i < 10000 && (hc_rd16(SDHCI_CLOCK_CONTROL) & 0x0005u); i++) {}
++	hc_wr8(SDHCI_SOFTWARE_RESET, 0x06u);
++	for (unsigned i = 0; i < 10000 && (hc_rd8(SDHCI_SOFTWARE_RESET) & 0x06u); i++) {}
++	*(volatile uint32_t *)(gcc + 0x16004) |= 1u;
++	*(volatile uint32_t *)(gcc + 0x16008) |= 1u;
++	*(volatile uint32_t *)(gcc + 0x16034) = 0;
++	*(volatile uint32_t *)(gcc + 0x16038) = 0;
++	*(volatile uint32_t *)(gcc + 0x1603c) = 0;
++	uint32_t cur = *(volatile uint32_t *)(gcc + 0x16030);
++	*(volatile uint32_t *)(gcc + 0x16030) = (cur & ~0x0010371fu) | new_cfg;
++	*(volatile uint32_t *)(gcc + 0x1602c) |= 1u;
++	int ok = 0;
++	for (unsigned i = 0; i < 65536; i++) {
++		if (!(*(volatile uint32_t *)(gcc + 0x1602c) & 1u)) { ok = 1; break; }
++	}
++	hc_wr16(SDHCI_CLOCK_CONTROL, 0x0001u);
++	for (unsigned i = 0; i < 10000 && !(hc_rd16(SDHCI_CLOCK_CONTROL) & 0x0002u); i++) {}
++	hc_wr16(SDHCI_CLOCK_CONTROL, 0x0007u);
++	delay(2000);
++	return ok ? 0 : -1;
++}
++
++static int
++r11_pio_read_multi(uint64_t lba, uint32_t n, uint8_t *buf)
++{
++	/* 19.2 MHz cntpct_el0: 500 ms = 9600000 ticks */
++	uint64_t deadline = r11_cntpct() + 9600000ull;
++	uint32_t s;
++
++	if (hc_rd(SDHCI_PRESENT_STATE) & (SDHCI_CMD_INHIBIT | SDHCI_DATA_INHIBIT)) {
++		hc_wr8(SDHCI_SOFTWARE_RESET, 0x06u);
++		uint64_t rd = r11_cntpct() + 384000ull;
++		while (hc_rd8(SDHCI_SOFTWARE_RESET) & 0x06u) {
++			if (r11_cntpct() > rd) break;
++		}
++	}
++	while (hc_rd(SDHCI_PRESENT_STATE) & (SDHCI_CMD_INHIBIT | SDHCI_DATA_INHIBIT)) {
++		if (r11_cntpct() > deadline) return 0x201;
++	}
++	hc_wr(SDHCI_INT_STATUS, 0xffffffffu);
++	hc_wr16(SDHCI_BLOCK_SIZE, EMMC_BLOCK);
++	if (su.v4) {
++		hc_wr(SDHCI_DMA_ADDRESS, n);
++	} else {
++		hc_wr16(SDHCI_BLOCK_COUNT, (uint16_t)n);
++	}
++	hc_wr16(SDHCI_TRANSFER_MODE,
++	    SDHCI_TM_READ | SDHCI_TM_BLKCNT_EN | SDHCI_TM_MULTI | SDHCI_TM_AUTO_CMD12);
++	hc_wr(SDHCI_ARGUMENT, (uint32_t)lba);
++	hc_wr16(SDHCI_COMMAND, SDHCI_CMD(18,
++	    SDHCI_CMD_RESP_R48 | SDHCI_CMD_CRC | SDHCI_CMD_INDEX | SDHCI_CMD_DATA));
++	while (1) {
++		s = hc_rd(SDHCI_INT_STATUS);
++		if (s & SDHCI_INT_ERROR) {
++			goto fail;
++		}
++		if (s & SDHCI_INT_CMD_COMPLETE) {
++			hc_wr(SDHCI_INT_STATUS, SDHCI_INT_CMD_COMPLETE);
++			break;
++		}
++		if (r11_cntpct() > deadline) goto fail;
++	}
++	for (uint32_t b = 0; b < n; b++) {
++		uint32_t *dst = (uint32_t *)(buf + (uint64_t)b * EMMC_BLOCK);
++		while (1) {
++			s = hc_rd(SDHCI_INT_STATUS);
++			if (s & SDHCI_INT_ERROR) goto fail;
++			if (s & SDHCI_INT_BUF_RDY) {
++				hc_wr(SDHCI_INT_STATUS, SDHCI_INT_BUF_RDY);
++				break;
++			}
++			if (r11_cntpct() > deadline) goto fail;
++		}
++		for (unsigned w = 0; w < EMMC_BLOCK / 4; w += 4) {
++			dst[w + 0] = hc_rd(SDHCI_BUFFER);
++			dst[w + 1] = hc_rd(SDHCI_BUFFER);
++			dst[w + 2] = hc_rd(SDHCI_BUFFER);
++			dst[w + 3] = hc_rd(SDHCI_BUFFER);
++		}
++	}
++	while (1) {
++		s = hc_rd(SDHCI_INT_STATUS);
++		if (s & SDHCI_INT_ERROR) goto fail;
++		if (s & SDHCI_INT_TX_COMPLETE) {
++			hc_wr(SDHCI_INT_STATUS, 0xffffffffu);
++			return 0;
++		}
++		if (r11_cntpct() > deadline) goto fail;
++	}
++fail:
++	hc_wr8(SDHCI_SOFTWARE_RESET, 0x06u);
++	{
++		uint64_t rd = r11_cntpct() + 384000ull;
++		while (hc_rd8(SDHCI_SOFTWARE_RESET) & 0x06u) {
++			if (r11_cntpct() > rd) break;
++		}
++	}
++	hc_wr(SDHCI_INT_STATUS, 0xffffffffu);
++	return 0x202;
++}
++
+ static int
+ r11_pio_read_one(uint64_t lba, uint8_t *buf)
+ {
+@@ -2484,17 +2709,64 @@
+ 			delay(1000);
+ 		}
++		/* 3. Boost GCC sdcc1_apps_clk_src root clock (SDM660 ignores SDHCI divider):
++		 *    0x0117 = GPLL0/12 (50 MHz), 0x011f = GPLL0/16 (37.5 MHz), 0x0001 = XO (19.2 MHz) */
++		{
++			vm_offset_t gcc = ml_io_map(0x00100000, 0x20000);
++			if (gcc) {
++				uint32_t saved_cfg = *(volatile uint32_t *)(gcc + 0x16030);
++				static const uint32_t kCfgs[] = { 0x00000117u, 0x0000011fu, 0x00000001u };
++				uint8_t mbuf[2048];
++				int boosted = 0;
++				for (unsigned ci = 0; ci < 3; ci++) {
++					hc_wr8(SDHCI_HOST_CONTROL, (uint8_t)(best_hc1 | (ci < 2 ? 0x04u : 0x00u)));
++					if (r11_gcc_set_cfg(gcc, kCfgs[ci]) == 0 &&
++					    r11_pio_read_one(1, probe_blk) == 0 &&
++					    memcmp(probe_blk, "EFI PART", 8) == 0 &&
++					    r11_pio_read_multi(1, 4, mbuf) == 0 &&
++					    memcmp(mbuf, "EFI PART", 8) == 0) {
++						boosted = 1;
++						break;
++					}
++				}
++				if (!boosted) {
++					(void)r11_gcc_set_cfg(gcc, saved_cfg & 0x0010371fu);
++				}
++				r11_emmc_gcc_cfg = *(volatile uint32_t *)(gcc + 0x16030);
++				qcom_emmc_hc1 = hc_rd8(SDHCI_HOST_CONTROL);
++				sirius_emmc_clock = hc_rd16(SDHCI_CLOCK_CONTROL);
++			}
++		}
+ 	}
+-	while (count--) {
++	uint64_t t0 = r11_cntpct();
++	uint32_t total = count;
++	while (count > 0) {
++		uint32_t n = count > 128u ? 128u : count;
++		if (n > 1) {
++			err = r11_pio_read_multi(lba, n, buf);
++			if (!err) {
++				r11_emmc_c18_ok++;
++				lba += n;
++				buf += (uint64_t)n * EMMC_BLOCK;
++				count -= n;
++				continue;
++			}
++			r11_emmc_c18_fb++;
++		}
+ 		for (int tries = 0; tries < 4; tries++) {
+ 			err = r11_pio_read_one(lba, buf);
+ 			if (!err) break;
+ 			hc_wr8(SDHCI_SOFTWARE_RESET, 0x06u);
+ 			delay(1000);
+ 		}
+ 		if (err) break;
+ 		lba++;
+ 		buf += EMMC_BLOCK;
++		count--;
++	}
++	if (!err && total > 0) {
++		r11_emmc_rd_bytes += (uint64_t)total * EMMC_BLOCK;
++		r11_emmc_rd_ticks += (r11_cntpct() - t0);
+ 	}
+ 	if (!qcom_emmc_early) lck_mtx_unlock(&qcom_emmc_lock);
+ 	return err;
+ }

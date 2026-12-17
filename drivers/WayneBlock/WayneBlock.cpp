@@ -164,7 +164,7 @@ static const uint32_t kApfsContainerProbeScore = 1000u;
 /* 8 blocks per card call: the PIO path costs one command and one response wait
  * per block, and 4 KiB is small enough to be a static buffer rather than a
  * kernel-stack array. */
-static const uint32_t kChunkReadBlocks = 64;
+static const uint32_t kChunkReadBlocks = 128;
 static const uint32_t kChunkWriteBlocks = 64;
 static uint32_t gChunk[kChunkReadBlocks * kBlockWords];
 static uint32_t gWriteChunk[kChunkWriteBlocks * kBlockWords];

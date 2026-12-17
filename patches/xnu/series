@@ -249,3 +249,6 @@ zzzz-data-mount-standalone.patch
 # Guard NULL amfi pointer in ubc_cs_blob_add / kern_cs / kern_proc when AMFI is skipped.
 zzz-amfi-null-guard.patch
 
+# Multi-block CMD18 fast PIO eMMC reads and live throughput telemetry.
+zzz-emmc-fast-pio.patch
+

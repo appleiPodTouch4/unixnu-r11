@@ -571,9 +571,9 @@ kernel_args = [
   # because without it the first tick only counts and re-arms CNTV_CVAL, XNU's
   # clock never advances, and dlil_init's msleep() waits forever.
   "armcpu-timer-call=1",
-  # PPI 14 of the DT arch-timer node -> INTID 30 = EL1 virtual timer (CNTV).
-  # 27 stays available as an override should the AUD row contradict this.
-  "armcpu-timer-intid=30",
+  # Mainline Linux sdm660.dtsi: Virtual Timer (CNTV) is PPI 3 -> INTID 19 (16+3).
+  # INTID 30 and 21 were stuck level-high PPIs causing a 250,000 IRQ/s storm!
+  "armcpu-timer-intid=19",
 ]
 
 # /chosen 与 /chosen/manifest-properties（AppleImage4 在 mac_policy_initmach 里读的东西）

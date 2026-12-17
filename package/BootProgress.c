@@ -642,18 +642,38 @@ static void draw(unsigned now) {
    * (ERR_INT_STATUS << 16) | INT_STATUS from the last DMA read.
    * boot-irq61: ps/clk/vs moved back to the stage text; row 3 keeps hc1/hc2/w and the
    * block/DMA status so st/de stay inside the panel width. */
-  snprintf(b,sizeof(b),"emmc2 v4=%u hc1=%02x/%02x hc2=%04x/%04x w=%u bs=%u bc=%u sdm=%u ok=%u st=%08x de=%08x",
-    &qcom_emmc_v4 ? qcom_emmc_v4 : 0u,
-    &qcom_emmc_hc1 ? qcom_emmc_hc1 : 0u,
-    &qcom_emmc_hc1_boot ? qcom_emmc_hc1_boot : 0u,
-    &qcom_emmc_hc2 ? qcom_emmc_hc2 : 0u,
-    &qcom_emmc_hc2_boot ? qcom_emmc_hc2_boot : 0u,
-    &qcom_emmc_warm ? qcom_emmc_warm : 0u,
-    qcom_emmc_bs & 0xffffu, qcom_emmc_bc,
-    qcom_emmc_sdm & 1u,
-    &qcom_emmc_sdma_ok ? qcom_emmc_sdma_ok : 0u,
-    &qcom_emmc_st13 ? qcom_emmc_st13 : 0u,
-    &qcom_emmc_dmaerr ? qcom_emmc_dmaerr : 0u);
+  {
+    extern volatile uint64_t r11_emmc_rd_bytes __attribute__((weak_import));
+    extern volatile uint64_t r11_emmc_rd_ticks __attribute__((weak_import));
+    extern volatile uint32_t r11_emmc_c18_ok __attribute__((weak_import));
+    extern volatile uint32_t r11_emmc_c18_fb __attribute__((weak_import));
+    extern volatile uint32_t r11_emmc_gcc_cfg __attribute__((weak_import));
+    uint64_t rdb = &r11_emmc_rd_bytes ? r11_emmc_rd_bytes : 0ull;
+    uint64_t rdt = &r11_emmc_rd_ticks ? r11_emmc_rd_ticks : 0ull;
+    if (rdb > 0 && rdt > 0) {
+      uint64_t f = 0; __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f)); if (!f) f = 19200000ull;
+      uint64_t kbps = (rdb * f) / (rdt * 1024ull);
+      snprintf(b,sizeof(b),"emmc2 rd=%lluMiB spd=%llu.%lluMB/s c18=%u/%u gcc=%04x hc1=%02x/%02x",
+        (unsigned long long)(rdb >> 20), (unsigned long long)(kbps / 1024ull),
+        (unsigned long long)(((kbps % 1024ull) * 10ull) / 1024ull),
+        &r11_emmc_c18_ok ? r11_emmc_c18_ok : 0u, &r11_emmc_c18_fb ? r11_emmc_c18_fb : 0u,
+        &r11_emmc_gcc_cfg ? (r11_emmc_gcc_cfg & 0xffffu) : 0u,
+        &qcom_emmc_hc1 ? qcom_emmc_hc1 : 0u, &qcom_emmc_hc1_boot ? qcom_emmc_hc1_boot : 0u);
+    } else {
+      snprintf(b,sizeof(b),"emmc2 v4=%u hc1=%02x/%02x hc2=%04x/%04x w=%u bs=%u bc=%u sdm=%u ok=%u st=%08x de=%08x",
+        &qcom_emmc_v4 ? qcom_emmc_v4 : 0u,
+        &qcom_emmc_hc1 ? qcom_emmc_hc1 : 0u,
+        &qcom_emmc_hc1_boot ? qcom_emmc_hc1_boot : 0u,
+        &qcom_emmc_hc2 ? qcom_emmc_hc2 : 0u,
+        &qcom_emmc_hc2_boot ? qcom_emmc_hc2_boot : 0u,
+        &qcom_emmc_warm ? qcom_emmc_warm : 0u,
+        qcom_emmc_bs & 0xffffu, qcom_emmc_bc,
+        qcom_emmc_sdm & 1u,
+        &qcom_emmc_sdma_ok ? qcom_emmc_sdma_ok : 0u,
+        &qcom_emmc_st13 ? qcom_emmc_st13 : 0u,
+        &qcom_emmc_dmaerr ? qcom_emmc_dmaerr : 0u);
+    }
+  }
   if (!panel_minimal) line(3,b,0xffffffff);
   // Row 4 carried the root-match counters (fnd/cand/fam/passes). They answered
   // their question and are now dead: the pass that publishes the DT nodes is not
