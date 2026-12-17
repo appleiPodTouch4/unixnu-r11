@@ -557,3 +557,30 @@
 +	}
 +	return me->metaCast(toType);
  }
+--- a/iokit/Kernel/IORegistryEntry.cpp
++++ b/iokit/Kernel/IORegistryEntry.cpp
+@@ -2495,15 +2495,23 @@
+ 	// next sibling - release current
+ 	if (where->current) {
+-		where->current->release();
++		uintptr_t r11_cvt = *(const uintptr_t *)where->current;
++		if (r11_cvt >= 0xfffffff004000000ULL && r11_cvt < 0xfffffff010000000ULL) {
++			where->current->release();
++		}
+ 	}
+ 
+ 	if (where->iter) {
+ 		next = (IORegistryEntry *) where->iter->getNextObject();
+ 
+ 		if (next) {
+-			next->retain();
++			uintptr_t r11_nvt = *(const uintptr_t *)next;
++			if (r11_nvt >= 0xfffffff004000000ULL && r11_nvt < 0xfffffff010000000ULL) {
++				next->retain();
++			} else {
++				next = NULL;
++			}
+ 		} else if (!where->iter->isValid()) {
+ 			options |= kIORegistryIteratorInvalidFlag;
+ 		}
+ 	}
