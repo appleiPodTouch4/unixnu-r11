@@ -76,16 +76,25 @@
  				if ((offset & PAGE_MASK) || offset >= codeLimit ||
  				    blob->csb_native4k_hashes == NULL ||
  				    index >= blob->csb_native4k_hash_count ||
-@@ -6170,17 +6170,31 @@
+@@ -6170,17 +6170,40 @@
 +uint32_t cs_text_fixup_offhit;
 +uint32_t cs_text_fixup_namehit;
 +uint32_t cs_text_fixup_valword;
++uint32_t r11_bb_pgn, r11_bb_pg[8];
 +
  uint32_t
  cs_text_fixup_page(struct vnode *vp, memory_object_offset_t page_offset, void *kva)
  {
  	uint32_t written = 0;
 +	proc_t cp = current_proc();
++	if (cp != NULL && strcmp(cp->p_comm, "backboardd") == 0 && page_offset < 0xd8000ULL) {
++		uint32_t pg = (uint32_t)(page_offset >> 12);
++		uint32_t n = r11_bb_pgn;
++		if (n == 0 || r11_bb_pg[(n - 1) & 7] != pg) {
++			r11_bb_pg[n & 7] = pg;
++			r11_bb_pgn = n + 1;
++		}
++	}
  	for (uint32_t i = 0; i < cs_text_fixup_count; i++) {
  		const struct cs_text_fixup *f = &cs_text_fixups[i];
 -		if (f->offset < page_offset || f->offset + f->length > page_offset + PAGE_SIZE) {
@@ -199,7 +208,36 @@
  
 --- a/iokit/Kernel/IOUserClient.cpp
 +++ b/iokit/Kernel/IOUserClient.cpp
-@@ -602,12 +602,24 @@
+@@ -581,33 +581,53 @@
+ 	if (!obj) {
+ 		return;
+ 	}
++	uintptr_t r11_vt_add = *(const uintptr_t *)obj;
++	if (r11_vt_add < 0xfffffff004000000ULL || r11_vt_add >= 0xfffffff010000000ULL) {
++		return;
++	}
+ 
+ 	if ((IKOT_IOKIT_CONNECT == type)
+ 	    && (uc = OSDynamicCast(IOUserClient, obj))) {
+ 		OSIncrementAtomic(&uc->__ipc);
+ 	}
+ 
+ 	obj->retain();
+ }
+ 
+ void
+ iokit_remove_reference( io_object_t obj )
+ {
+ 	if (obj) {
++		uintptr_t r11_vt_rem = *(const uintptr_t *)obj;
++		if (r11_vt_rem < 0xfffffff004000000ULL || r11_vt_rem >= 0xfffffff010000000ULL) {
++			return;
++		}
+ 		obj->release();
+ 	}
+ }
+ #endif // __clang_analyzer__
+ 
 +extern "C" {
 +uint32_t r11_mfb_calls, r11_mfb_errs, r11_mfb_sel[10];
 +int32_t r11_mfb_rc[10];
@@ -224,6 +262,20 @@
  
  	if ((uc = OSDynamicCast(IOUserClient, obj))) {
  		if (1 == OSDecrementAtomic(&uc->__ipc) && uc->isInactive()) {
+@@ -681,6 +681,13 @@
+ 	IOUserNotification * notify;
+ 	IOUserServerCheckInToken * token;
+ 
++	if (!obj) {
++		return kIOReturnSuccess;
++	}
++	uintptr_t r11_vt = *(const uintptr_t *)obj;
++	if (r11_vt < 0xfffffff004000000ULL || r11_vt >= 0xfffffff010000000ULL) {
++		return kIOReturnSuccess;
++	}
+ 	if (!IOMachPort::noMoreSendersForObject( obj, type, mscount )) {
+ 		return kIOReturnNotReady;
+ 	}
 @@ -1501,7 +1501,30 @@
  	/* Validate input arguments */
  	if (task == kernel_task || entitlement == NULL) {
@@ -347,3 +399,161 @@
  
  	/* If the map is switched, and is switch-protected, we must protect
  	 * some pages from being write-faulted: immutable pages because by
+--- a/osfmk/ipc/mach_msg.c
++++ b/osfmk/ipc/mach_msg.c
+@@ -120,6 +120,44 @@
+ #define offsetof(type, member)  ((size_t)(&((type *)0)->member))
+ #endif /* offsetof */
+ 
++extern struct proc *current_proc(void);
++extern char *proc_name_address(struct proc *p);
++uint32_t r11_bb_bs_tx = 0, r11_sb_bs_tx = 0;
++uint32_t r11_bb_bs_rtn = 0, r11_bb_bs_rerr = 0xffffffffu, r11_bb_bs_rbits = 0;
++uint32_t r11_sb_bs_rtn = 0, r11_sb_bs_rerr = 0xffffffffu, r11_sb_bs_rbits = 0;
++static uintptr_t r11_bb_wait_th = 0, r11_sb_wait_th = 0;
++uint32_t r11_sb_cas_tx = 0, r11_bb_cas_rx = 0, r11_bb_cas_tx = 0, r11_sb_cas_rx = 0;
++uint32_t r11_sb_cas_rc = 0, r11_sb_cas_sz = 0, r11_sb_cas_bits = 0;
++static uint32_t
++r11_xpc_u64_after(const char *buf, size_t n, const char *key, size_t klen)
++{
++	for (size_t i = 0; i + klen + 16 <= n; i++) {
++		if (buf[i] == key[0] && memcmp(buf + i, key, klen) == 0 && buf[i + klen] == 0) {
++			size_t off = (i + klen + 1 + 3) & ~(size_t)3;
++			if (off + 12 <= n) {
++				uint32_t val = 0;
++				memcpy(&val, buf + off + 4, 4);
++				return val;
++			}
++		}
++	}
++	return 0xffffffffu;
++}
++static int
++r11_has_cars(mach_vm_address_t addr, mach_msg_size_t sz, uint32_t *rtn_out)
++{
++	if (!addr || sz < 24 || sz > 2048) return 0;
++	char buf[512];
++	size_t n = sz < sizeof(buf) ? (size_t)sz : sizeof(buf);
++	if (copyin((user_addr_t)addr, buf, n) != 0) return 0;
++	for (size_t i = 0; i + 14 <= n; i++) {
++		if (buf[i] == 'C' && buf[i + 1] == 'A' && memcmp(buf + i, "CARenderServer", 14) == 0) {
++			if (rtn_out) *rtn_out = r11_xpc_u64_after(buf, n, "routine", 7);
++			return 1;
++		}
++	}
++	return 0;
++}
+ /*
+  * Forward declarations - kernel internal routines
+  */
+@@ -354,10 +392,49 @@
+ 			*oqos = kmsg->ikm_qos_override;
+ 		}
+ 		ipc_kmsg_add_trailer(kmsg, space, option64, self, seqno, FALSE, context);
++		mach_msg_id_t r11_mid = ikm_header(kmsg)->msgh_id;
++		mach_msg_bits_t r11_mbits = ikm_header(kmsg)->msgh_bits;
++		mach_msg_size_t r11_msz = ikm_header(kmsg)->msgh_size;
+ 
+ 		mr = ipc_kmsg_put_to_user(kmsg, option64, msg_rcv_addr, msg_rcv_size,
+ 		    aux_rcv_addr, aux_rcv_size, trailer_size, &cpout_msg_size, &cpout_aux_size);
+ 		/* kmsg freed */
++		if (mr == MACH_MSG_SUCCESS) {
++			uintptr_t r11_th = (uintptr_t)self;
++			if (r11_th == r11_bb_wait_th || r11_th == r11_sb_wait_th) {
++				int is_bb_r = (r11_th == r11_bb_wait_th);
++				if (is_bb_r) r11_bb_wait_th = 0;
++				else r11_sb_wait_th = 0;
++				uint32_t rerr = 0xffffffffu;
++				if (cpout_msg_size >= 32) {
++					char rbuf[256];
++					size_t rn = cpout_msg_size < sizeof(rbuf) ? (size_t)cpout_msg_size : sizeof(rbuf);
++					if (copyin((user_addr_t)msg_rcv_addr, rbuf, rn) == 0) {
++						rerr = r11_xpc_u64_after(rbuf, rn, "error", 5);
++					}
++				}
++				if (is_bb_r) { r11_bb_bs_rbits = r11_mbits; r11_bb_bs_rerr = rerr; }
++				else { r11_sb_bs_rbits = r11_mbits; r11_sb_bs_rerr = rerr; }
++			}
++			if (r11_mid == 40231 || r11_mid == 40331) {
++				struct proc *r11_p = current_proc();
++				const char *r11_pn = r11_p ? proc_name_address(r11_p) : NULL;
++				if (r11_mid == 40231 && r11_pn && strncmp(r11_pn, "backboardd", 10) == 0) {
++					os_atomic_inc(&r11_bb_cas_rx, relaxed);
++				} else if (r11_mid == 40331 && r11_pn && strncmp(r11_pn, "SpringBoard", 11) == 0) {
++					os_atomic_inc(&r11_sb_cas_rx, relaxed);
++					r11_sb_cas_sz = r11_msz;
++					r11_sb_cas_bits = r11_mbits;
++					if (cpout_msg_size >= 40) {
++						uint32_t hdr[12] = {};
++						size_t cn = cpout_msg_size < sizeof(hdr) ? (size_t)cpout_msg_size : sizeof(hdr);
++						if (copyin((user_addr_t)msg_rcv_addr, hdr, cn) == 0) {
++							r11_sb_cas_rc = (r11_mbits & MACH_MSGH_BITS_COMPLEX) ? hdr[11] : hdr[8];
++						}
++					}
++				}
++			}
++		}
+ 	}
+ 
+ 	if (sizep) {
+@@ -835,6 +912,31 @@
+ 	if (mr != MACH_MSG_SUCCESS) {
+ 		return mr;
+ 	}
++	{
++		struct proc *r11_p = current_proc();
++		const char *r11_pn = r11_p ? proc_name_address(r11_p) : NULL;
++		if (r11_pn) {
++			int is_sb = (r11_pn[0] == 'S' && strncmp(r11_pn, "SpringBoard", 11) == 0);
++			int is_bb = (!is_sb && r11_pn[0] == 'b' && strncmp(r11_pn, "backboardd", 10) == 0);
++			if (is_sb || is_bb) {
++				mach_msg_id_t r11_mid = ikm_header(kmsg)->msgh_id;
++				uint32_t r11_rtn = 0;
++				if (is_sb && r11_mid == 40231) os_atomic_inc(&r11_sb_cas_tx, relaxed);
++				else if (is_bb && r11_mid == 40331) os_atomic_inc(&r11_bb_cas_tx, relaxed);
++				else if (r11_has_cars(msg_addr, msg_send_size, &r11_rtn)) {
++					if (is_sb) {
++						os_atomic_inc(&r11_sb_bs_tx, relaxed);
++						r11_sb_bs_rtn = r11_rtn;
++						r11_sb_wait_th = (uintptr_t)current_thread();
++					} else {
++						os_atomic_inc(&r11_bb_bs_tx, relaxed);
++						r11_bb_bs_rtn = r11_rtn;
++						r11_bb_wait_th = (uintptr_t)current_thread();
++					}
++				}
++			}
++		}
++	}
+ 
+ 	KERNEL_DEBUG_CONSTANT(MACHDBG_CODE(DBG_MACH_IPC, MACH_IPC_KMSG_LINK) | DBG_FUNC_NONE,
+ 	    (uintptr_t)msg_addr,
+--- a/security/mac_base.c
++++ b/security/mac_base.c
+@@ -1616,6 +1616,10 @@
+ 		mac_policy_list_unbusy();
+ 	}
+ 
+ done:
++	if (error == ENOPOLICY && strcmp(target, "Sandbox") == 0 &&
++	    (uap->call == 2 || uap->call == 4)) {
++		error = 0;
++	}
+ 	return error;
+ }
+--- a/libkern/c++/OSMetaClass.cpp
++++ b/libkern/c++/OSMetaClass.cpp
+@@ -292,5 +292,12 @@
+ 	const OSMetaClassBase * me,
+ 	const OSMetaClass     * toType)
+ {
+-	return (me)? me->metaCast(toType) : NULL;
++	if (!me) {
++		return NULL;
++	}
++	uintptr_t r11_vt = *(const uintptr_t *)me;
++	if (r11_vt < 0xfffffff004000000ULL || r11_vt >= 0xfffffff010000000ULL) {
++		return NULL;
++	}
++	return me->metaCast(toType);
+ }

@@ -1172,26 +1172,32 @@ static void draw(unsigned now) {
         snprintf(x2,sizeof(x2),"BB-BT2 %.82s",slen > 72 ? s + 72 : (r11_bb_reason[0] ? r11_bb_reason : "-"));
         line(36,x1,0xff00ffff);
         line(37,x2,0xff00ffff);
-      } else if(r11_sb_crash[0] || r11_sb_reason[0]) {
-        extern uint32_t r11_mfb_calls, r11_mfb_errs, r11_mfb_sel[10], r11_surf_calls, r11_surf_errs, r11_bb_open_n;
-        extern char r11_bb_open_log[96];
-        const char *btp = strnstr(r11_sb_crash, "+", sizeof(r11_sb_crash));
-        if(r11_bb_open_n) {
-          snprintf(x1,sizeof(x1),"BB-OP(%u) %.44s | MFB%u/%u SF%u/%u",
-            r11_bb_open_n, r11_bb_open_log, r11_mfb_calls, r11_mfb_errs, r11_surf_calls, r11_surf_errs);
-        } else if(r11_mfb_calls) {
-          snprintf(x1,sizeof(x1),"MFB c=%u/%u s=%u,%u,%u,%u,%u,%u,%u,%u,%u | SF c=%u/%u",
-            r11_mfb_calls, r11_mfb_errs,
-            r11_mfb_sel[0],r11_mfb_sel[1],r11_mfb_sel[2],r11_mfb_sel[3],
-            r11_mfb_sel[4],r11_mfb_sel[5],r11_mfb_sel[6],r11_mfb_sel[7],r11_mfb_sel[8],
-            r11_surf_calls, r11_surf_errs);
-        } else {
-          snprintf(x1,sizeof(x1),"SB-PC %.83s",r11_sb_reason[0] ? r11_sb_reason : r11_sb_crash);
-        }
-        snprintf(x2,sizeof(x2),"SB-BT %.83s",btp ? btp : r11_sb_crash);
-        line(36,x1,0xffffff00);
-        line(37,x2,0xffffff00);
       } else {
+        extern uint32_t r11_mfb_calls, r11_mfb_errs, r11_surf_calls, r11_surf_errs;
+        extern uint32_t r11_bb_bs_tx __attribute__((weak_import));
+        extern uint32_t r11_sb_bs_tx __attribute__((weak_import));
+        extern uint32_t r11_bb_bs_rtn __attribute__((weak_import));
+        extern uint32_t r11_bb_bs_rerr __attribute__((weak_import));
+        extern uint32_t r11_bb_bs_rbits __attribute__((weak_import));
+        extern uint32_t r11_sb_bs_rtn __attribute__((weak_import));
+        extern uint32_t r11_sb_bs_rerr __attribute__((weak_import));
+        extern uint32_t r11_sb_bs_rbits __attribute__((weak_import));
+        extern uint32_t r11_sb_cas_tx __attribute__((weak_import));
+        extern uint32_t r11_sb_cas_rx __attribute__((weak_import));
+        if(r11_sb_crash[0] || r11_sb_reason[0] || (&r11_bb_bs_tx && r11_bb_bs_tx) || (&r11_sb_bs_tx && r11_sb_bs_tx) || r11_mfb_calls || r11_surf_calls) {
+          const char *btp = strnstr(r11_sb_crash, "+", sizeof(r11_sb_crash));
+          snprintf(x1,sizeof(x1),"CAS bs=%u/%u bb(e=%u b=%x) sb(e=%u b=%x) tx=%u/%u",
+            &r11_bb_bs_tx?r11_bb_bs_tx:0u, &r11_sb_bs_tx?r11_sb_bs_tx:0u,
+            &r11_bb_bs_rerr?r11_bb_bs_rerr:0u, &r11_bb_bs_rbits?r11_bb_bs_rbits:0u,
+            &r11_sb_bs_rerr?r11_sb_bs_rerr:0u, &r11_sb_bs_rbits?r11_sb_bs_rbits:0u,
+            &r11_sb_cas_tx?r11_sb_cas_tx:0u, &r11_sb_cas_rx?r11_sb_cas_rx:0u);
+          if(r11_sb_crash[0] || r11_sb_reason[0])
+            snprintf(x2,sizeof(x2),"SB-BT %.83s",btp ? btp : r11_sb_crash);
+          else
+            snprintf(x2,sizeof(x2),"OK! MFB=%u/%u SF=%u/%u",r11_mfb_calls,r11_mfb_errs,r11_surf_calls,r11_surf_errs);
+          line(36,x1,r11_sb_crash[0]?0xffffff00:0xff00ff88);
+          line(37,x2,r11_sb_crash[0]?0xffffff00:0xff00ff88);
+        } else {
       unsigned nxf = xpc_fail_count;
       if(nxf) {
         int bb_i = -1;
@@ -1215,6 +1221,7 @@ static void draw(unsigned now) {
         }
         line(36,x1,0xff00ffff);
         line(37,x2,0xff00ffff);
+      }
       }
       }
     }
