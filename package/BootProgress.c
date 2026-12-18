@@ -1217,6 +1217,8 @@ static void draw(unsigned now) {
         extern char r11_sb_ulock_bt[96] __attribute__((weak_import));
         extern uint32_t r11_lsd_tx __attribute__((weak_import));
         extern uint32_t r11_lsd_rx __attribute__((weak_import));
+        extern uint32_t r11_lsd_opens __attribute__((weak_import));
+        extern char r11_lsd_path[72] __attribute__((weak_import));
         extern char r11_lsd_svc[2][32] __attribute__((weak_import));
         extern char r11_lsd_bt[64] __attribute__((weak_import));
         extern uint32_t r11_nd_rx __attribute__((weak_import));
@@ -1247,10 +1249,10 @@ static void draw(unsigned now) {
               &r11_sb_main_tx?r11_sb_main_tx:0u, &r11_sb_main_rx?r11_sb_main_rx:0u,
               &r11_lsd_tx?r11_lsd_tx:0u, &r11_lsd_rx?r11_lsd_rx:0u,
               r11_ui_ca_ex, &r11_bb_ca_rx?r11_bb_ca_rx:0u);
-            snprintf(x2,sizeof(x2),"LSD %.26s | %.22s | %.30s",
-              (&r11_lsd_svc && r11_lsd_svc[0][0])?r11_lsd_svc[0]:"-",
-              (&r11_lsd_svc && r11_lsd_svc[1][0])?r11_lsd_svc[1]:"-",
-              (&r11_lsd_bt && r11_lsd_bt[0])?r11_lsd_bt:"-");
+            snprintf(x2,sizeof(x2),"LSD op=%u %.70s",
+              &r11_lsd_opens?r11_lsd_opens:0u,
+              (&r11_lsd_path && r11_lsd_path[0])?r11_lsd_path:
+              ((&r11_lsd_svc && r11_lsd_svc[0][0])?r11_lsd_svc[0]:"-"));
           }
           line(36,x1,r11_sb_crash[0]?0xffffff00:0xff00ff88);
           line(37,x2,r11_sb_crash[0]?0xffffff00:0xff00ff88);

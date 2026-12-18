@@ -419,7 +419,7 @@
  	 * some pages from being write-faulted: immutable pages because by
 --- a/osfmk/ipc/mach_msg.c
 +++ b/osfmk/ipc/mach_msg.c
-@@ -120,6 +120,102 @@
+@@ -120,6 +120,103 @@
  #define offsetof(type, member)  ((size_t)(&((type *)0)->member))
  #endif /* offsetof */
  
@@ -434,7 +434,8 @@
 +extern void boot_progress_capture_bt(char *, unsigned long) __attribute__((weak_import));
 +uint32_t r11_sb_msg_tx = 0, r11_sb_msg_rx = 0, r11_sb_last_mid = 0;
 +uint32_t r11_sb_main_tx = 0, r11_sb_main_rx = 0, r11_sb_main_mid = 0, r11_sb_main_in = 0;
-+uint32_t r11_nd_rx = 0, r11_lsd_tx = 0, r11_lsd_rx = 0;
++uint32_t r11_nd_rx = 0, r11_lsd_tx = 0, r11_lsd_rx = 0, r11_lsd_opens = 0;
++char r11_lsd_path[72];
 +uintptr_t r11_sb_main_th = 0, r11_sb_ulock_owner = 0;
 +char r11_sb_ulock_bt[96], r11_lsd_bt[64];
 +char r11_sb_main_bt[96];
@@ -685,11 +686,45 @@
  }
 --- a/iokit/Kernel/IORegistryEntry.cpp
 +++ b/iokit/Kernel/IORegistryEntry.cpp
-@@ -758,6 +758,9 @@
+@@ -731,8 +731,15 @@
+ OSObject *
+ IORegistryEntry::getProperty( const OSSymbol * aKey) const
+ {
++	if (!this || !getPropertyTable()) {
++		return NULL;
++	}
++	uintptr_t r11_pt = *(const uintptr_t *)getPropertyTable();
++	if (r11_pt < 0xfffffff004000000ULL || r11_pt >= 0xfffffff010000000ULL) {
++		return NULL;
++	}
+ 	OSObject * obj;
+ 
+ 	PLOCK;
+ 	obj = getPropertyTable()->getObject( aKey );
+ 	PUNLOCK;
+@@ -743,6 +754,13 @@
+ void
+ IORegistryEntry::removeProperty( const OSSymbol * aKey)
+ {
++	if (!this || !getPropertyTable()) {
++		return;
++	}
++	uintptr_t r11_pt = *(const uintptr_t *)getPropertyTable();
++	if (r11_pt < 0xfffffff004000000ULL || r11_pt >= 0xfffffff010000000ULL) {
++		return;
++	}
+ 	PLOCK;
+ 	getPropertyTable()->removeObject( aKey );
+ 	PUNLOCK;
+@@ -758,6 +776,13 @@
  bool
  IORegistryEntry::setProperty( const OSSymbol * aKey, OSObject * anObject)
  {
 +	if (!this || !getPropertyTable()) {
++		return false;
++	}
++	uintptr_t r11_pt = *(const uintptr_t *)getPropertyTable();
++	if (r11_pt < 0xfffffff004000000ULL || r11_pt >= 0xfffffff010000000ULL) {
 +		return false;
 +	}
  	bool ret = false;
@@ -753,3 +788,28 @@
  		/* owner_thread has a +1 reference */
  
  		/*
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -4614,5 +4614,22 @@
+ 	vnode_t authvp = NULLVP;
+ 
+ 	oflags = uflags;
++	if (p && ndp && UIO_SEG_IS_USER_SPACE(ndp->ni_segflg)) {
++		const char *r11_pn = p->p_comm;
++		if (r11_pn && r11_pn[0] == 'l' && strcmp(r11_pn, "lsd") == 0) {
++			extern uint32_t r11_lsd_opens;
++			extern char r11_lsd_path[72];
++			char r11_pb[192];
++			size_t r11_pl = 0;
++			r11_lsd_opens++;
++			if (copyinstr(ndp->ni_dirp, r11_pb, sizeof(r11_pb), &r11_pl) == 0 && r11_pl > 4) {
++				if (strnstr(r11_pb, ".app", r11_pl) || strnstr(r11_pb, "csstore", r11_pl) ||
++				    strnstr(r11_pb, "SystemGroup", r11_pl) || strnstr(r11_pb, "LaunchServices", r11_pl)) {
++					const char *src = r11_pl > 68 ? (r11_pb + r11_pl - 68) : r11_pb;
++					strlcpy(r11_lsd_path, src, sizeof(r11_lsd_path));
++				}
++			}
++		}
++	}
+ 
+ 	amode = oflags & O_ACCMODE;
