@@ -1182,7 +1182,7 @@ static void draw(unsigned now) {
     line(46,b,0xff66ff66);
     {
       char x1[BP_COLS], x2[BP_COLS];
-      extern char r11_bb_crash[320], r11_bb_reason[200], r11_sb_crash[320], r11_sb_reason[200];
+      extern char r11_bb_crash[320], r11_bb_reason[200], r11_sb_crash[320], r11_sb_reason[200], r11_lsd_crash[320], r11_lsd_reason[200];
       x1[0]=0; x2[0]=0;
       if(r11_bb_crash[0] || r11_bb_reason[0]) {
         const char *btp = strnstr(r11_bb_crash, "+", sizeof(r11_bb_crash));
@@ -1215,6 +1215,10 @@ static void draw(unsigned now) {
         extern uintptr_t r11_sb_main_th __attribute__((weak_import));
         extern uintptr_t r11_sb_ulock_owner __attribute__((weak_import));
         extern char r11_sb_ulock_bt[96] __attribute__((weak_import));
+        extern uint32_t r11_lsd_tx __attribute__((weak_import));
+        extern uint32_t r11_lsd_rx __attribute__((weak_import));
+        extern char r11_lsd_svc[2][32] __attribute__((weak_import));
+        extern char r11_lsd_bt[64] __attribute__((weak_import));
         extern uint32_t r11_nd_rx __attribute__((weak_import));
         extern uint64_t r11_sb_main_slide __attribute__((weak_import));
         extern void boot_progress_thread_pc(void *, uint64_t *, uint64_t *) __attribute__((weak_import));
@@ -1230,19 +1234,23 @@ static void draw(unsigned now) {
               &r11_sb_bs_rerr?r11_sb_bs_rerr:0u, &r11_sb_bs_rbits?r11_sb_bs_rbits:0u,
               &r11_sb_cas_tx?r11_sb_cas_tx:0u, &r11_sb_cas_rx?r11_sb_cas_rx:0u);
             snprintf(x2,sizeof(x2),"SB-BT %.83s",btp ? btp : r11_sb_crash);
-          } else {
-            uint64_t opc=0, olr=0, ssl=(&r11_sb_main_slide)?r11_sb_main_slide:0ULL;
-            if(&r11_sb_ulock_owner && r11_sb_ulock_owner && boot_progress_thread_pc)
-              boot_progress_thread_pc((void *)r11_sb_ulock_owner, &opc, &olr);
-            uint64_t uopc=(opc>ssl+0x180000000ULL)?(opc-ssl):opc;
-            uint64_t uolr=(olr>ssl+0x180000000ULL)?(olr-ssl):olr;
-            snprintf(x1,sizeof(x1),"SB %u/%u m=%u/%u ow=%llx/%llx brx=%u",
+          } else if(r11_lsd_crash[0] || r11_lsd_reason[0]) {
+            snprintf(x1,sizeof(x1),"SB %u/%u m=%u/%u | LSD %u/%u ex=%u(%x) brx=%u",
               &r11_sb_msg_tx?r11_sb_msg_tx:0u, &r11_sb_msg_rx?r11_sb_msg_rx:0u,
               &r11_sb_main_tx?r11_sb_main_tx:0u, &r11_sb_main_rx?r11_sb_main_rx:0u,
-              (unsigned long long)uopc, (unsigned long long)uolr,
-              &r11_bb_ca_rx?r11_bb_ca_rx:0u);
-            snprintf(x2,sizeof(x2),"SB-UL %.82s",
-              (&r11_sb_ulock_bt && r11_sb_ulock_bt[0])?r11_sb_ulock_bt:"-");
+              &r11_lsd_tx?r11_lsd_tx:0u, &r11_lsd_rx?r11_lsd_rx:0u,
+              r11_ui_ca_ex, r11_ui_ca_st, &r11_bb_ca_rx?r11_bb_ca_rx:0u);
+            snprintf(x2,sizeof(x2),"LSD-AB %.82s", r11_lsd_crash[0]?r11_lsd_crash:r11_lsd_reason);
+          } else {
+            snprintf(x1,sizeof(x1),"SB %u/%u m=%u/%u | LSD %u/%u ex=%u brx=%u",
+              &r11_sb_msg_tx?r11_sb_msg_tx:0u, &r11_sb_msg_rx?r11_sb_msg_rx:0u,
+              &r11_sb_main_tx?r11_sb_main_tx:0u, &r11_sb_main_rx?r11_sb_main_rx:0u,
+              &r11_lsd_tx?r11_lsd_tx:0u, &r11_lsd_rx?r11_lsd_rx:0u,
+              r11_ui_ca_ex, &r11_bb_ca_rx?r11_bb_ca_rx:0u);
+            snprintf(x2,sizeof(x2),"LSD %.26s | %.22s | %.30s",
+              (&r11_lsd_svc && r11_lsd_svc[0][0])?r11_lsd_svc[0]:"-",
+              (&r11_lsd_svc && r11_lsd_svc[1][0])?r11_lsd_svc[1]:"-",
+              (&r11_lsd_bt && r11_lsd_bt[0])?r11_lsd_bt:"-");
           }
           line(36,x1,r11_sb_crash[0]?0xffffff00:0xff00ff88);
           line(37,x2,r11_sb_crash[0]?0xffffff00:0xff00ff88);
@@ -1527,6 +1535,8 @@ char r11_sb_crash[320];
 char r11_sb_reason[200];
 char r11_bb_crash[320];
 char r11_bb_reason[200];
+char r11_lsd_crash[320];
+char r11_lsd_reason[200];
 void boot_progress_exit(int pid,const char *name,int status,unsigned ns,uint64_t code) {
   if(!enabled)return;
   if(name) {
@@ -1554,7 +1564,13 @@ void boot_progress_exit(int pid,const char *name,int status,unsigned ns,uint64_t
           strlcpy(r11_sb_reason,boot_progress_throw_text,sizeof(r11_sb_reason));
       }
     }
-    else if(!strncmp(name,"notifyd",7)) { r11_ui_ca_ex++; r11_ui_ca_st=(uint32_t)status; }
+    else if(!strcmp(name,"lsd")) {
+      extern void boot_progress_capture_bt(char *, unsigned long) __attribute__((weak_import));
+      r11_ui_ca_ex++; r11_ui_ca_st=(uint32_t)status;
+      unsigned sig=(unsigned)status&127;
+      if(sig && pid==proc_selfpid() && boot_progress_capture_bt && !r11_lsd_crash[0])
+        boot_progress_capture_bt(r11_lsd_crash,sizeof(r11_lsd_crash));
+    }
   }
   census_note(name,1);
   if(name && !strcmp(name,"xpcproxy") && pid==proc_selfpid())xpc_fail_note(status,ns,code);

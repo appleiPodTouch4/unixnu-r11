@@ -1403,7 +1403,7 @@ index bcbb026..d5029d9 100644
 +			uint64_t total_bytes = (uint64_t)hdr[1] << 20;
 +			uint32_t page_count = hdr[2];
 +			vm_offset_t dst = 0;
-+			if (total_bytes >= (4ull << 20) && total_bytes <= (256ull << 20) &&
++			if (total_bytes >= (4ull << 20) && total_bytes <= (768ull << 20) &&
 +			    16ull + (uint64_t)page_count * 4100ull <= size &&
 +			    kmem_alloc(kernel_map, &dst, (vm_size_t)total_bytes,
 +			        KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_FILE) == KERN_SUCCESS) {

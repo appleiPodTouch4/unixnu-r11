@@ -419,7 +419,7 @@
  	 * some pages from being write-faulted: immutable pages because by
 --- a/osfmk/ipc/mach_msg.c
 +++ b/osfmk/ipc/mach_msg.c
-@@ -120,6 +120,78 @@
+@@ -120,6 +120,102 @@
  #define offsetof(type, member)  ((size_t)(&((type *)0)->member))
  #endif /* offsetof */
  
@@ -434,11 +434,35 @@
 +extern void boot_progress_capture_bt(char *, unsigned long) __attribute__((weak_import));
 +uint32_t r11_sb_msg_tx = 0, r11_sb_msg_rx = 0, r11_sb_last_mid = 0;
 +uint32_t r11_sb_main_tx = 0, r11_sb_main_rx = 0, r11_sb_main_mid = 0, r11_sb_main_in = 0;
-+uint32_t r11_nd_rx = 0;
++uint32_t r11_nd_rx = 0, r11_lsd_tx = 0, r11_lsd_rx = 0;
 +uintptr_t r11_sb_main_th = 0, r11_sb_ulock_owner = 0;
-+char r11_sb_ulock_bt[96];
++char r11_sb_ulock_bt[96], r11_lsd_bt[64];
 +char r11_sb_main_bt[96];
-+char r11_sb_svc[3][32];
++char r11_sb_svc[3][32], r11_lsd_svc[2][32];
++static void
++r11_note_svc2(mach_vm_address_t addr, mach_msg_size_t sz, char dst[2][32])
++{
++	if (!addr || sz < 32 || sz > 2048) return;
++	char buf[384];
++	size_t n = sz < sizeof(buf) ? (size_t)sz : sizeof(buf);
++	if (copyin((user_addr_t)addr, buf, n) != 0) return;
++	for (size_t i = 0; i + 14 <= n; i++) {
++		if (buf[i] == 'c' && memcmp(buf + i, "com.apple.", 10) == 0) {
++			const char *s = buf + i + 10;
++			size_t len = 0;
++			while (i + 10 + len < n && len < 30 && s[len] >= 0x21 && s[len] <= 0x7e) len++;
++			if (len >= 3) {
++				char tmp[32];
++				memcpy(tmp, s, len); tmp[len] = 0;
++				if (strncmp(tmp, dst[0], 31) != 0) {
++					memcpy(dst[1], dst[0], 32);
++					memcpy(dst[0], tmp, 32);
++				}
++				return;
++			}
++		}
++	}
++}
 +static void
 +r11_note_sb_svc(mach_vm_address_t addr, mach_msg_size_t sz)
 +{
@@ -498,7 +522,7 @@
  /*
   * Forward declarations - kernel internal routines
   */
-@@ -354,10 +420,63 @@
+@@ -354,10 +420,65 @@
  			*oqos = kmsg->ikm_qos_override;
  		}
  		ipc_kmsg_add_trailer(kmsg, space, option64, self, seqno, FALSE, context);
@@ -537,6 +561,8 @@
 +					}
 +				} else if (r11_rpn && r11_rpn[0] == 'n' && strncmp(r11_rpn, "notifyd", 7) == 0) {
 +					os_atomic_inc(&r11_nd_rx, relaxed);
++				} else if (r11_rpn && r11_rpn[0] == 'l' && strcmp(r11_rpn, "lsd") == 0) {
++					os_atomic_inc(&r11_lsd_rx, relaxed);
 +				}
 +			}
 +			if (r11_mid >= 40000 && r11_mid < 41000) {
@@ -562,7 +588,7 @@
  	}
  
  	if (sizep) {
-@@ -835,6 +948,50 @@
+@@ -835,6 +948,57 @@
  	if (mr != MACH_MSG_SUCCESS) {
  		return mr;
  	}
@@ -572,6 +598,13 @@
 +		if (r11_pn) {
 +			int is_sb = (r11_pn[0] == 'S' && strncmp(r11_pn, "SpringBoard", 11) == 0);
 +			int is_bb = (!is_sb && r11_pn[0] == 'b' && strncmp(r11_pn, "backboardd", 10) == 0);
++			if (!is_sb && !is_bb && r11_pn[0] == 'l' && strcmp(r11_pn, "lsd") == 0) {
++				os_atomic_inc(&r11_lsd_tx, relaxed);
++				r11_note_svc2(msg_addr, msg_send_size, r11_lsd_svc);
++				if (boot_progress_capture_bt) {
++					boot_progress_capture_bt(r11_lsd_bt, sizeof(r11_lsd_bt));
++				}
++			}
 +			if (is_sb || is_bb) {
 +				mach_msg_id_t r11_mid = ikm_header(kmsg)->msgh_id;
 +				uint32_t r11_rtn = 0;
@@ -615,14 +648,22 @@
  	    (uintptr_t)msg_addr,
 --- a/security/mac_base.c
 +++ b/security/mac_base.c
-@@ -1616,6 +1616,10 @@
+@@ -1616,6 +1616,18 @@
  		mac_policy_list_unbusy();
  	}
  
  done:
-+	if (error == ENOPOLICY && strcmp(target, "Sandbox") == 0 &&
-+	    (uap->call == 2 || uap->call == 4)) {
-+		error = 0;
++	if (error == ENOPOLICY && strcmp(target, "Sandbox") == 0) {
++		if (uap->call == 2 || uap->call == 4 || uap->call == 6 || uap->call == 7) {
++			error = 0;
++		} else if (uap->call == 5 && uap->arg) {
++			uint64_t r11_tok = 0;
++			if (copyin((user_addr_t)uap->arg + 0x20, &r11_tok, sizeof(r11_tok)) == 0 && r11_tok) {
++				static const char r11_ok[] = "r11-allow";
++				(void)copyout(r11_ok, (user_addr_t)r11_tok, sizeof(r11_ok));
++			}
++			error = 0;
++		}
 +	}
  	return error;
  }
