@@ -685,7 +685,17 @@
  }
 --- a/iokit/Kernel/IORegistryEntry.cpp
 +++ b/iokit/Kernel/IORegistryEntry.cpp
-@@ -2495,14 +2495,22 @@
+@@ -758,6 +758,9 @@
+ bool
+ IORegistryEntry::setProperty( const OSSymbol * aKey, OSObject * anObject)
+ {
++	if (!this || !getPropertyTable()) {
++		return false;
++	}
+ 	bool ret = false;
+ 
+ 	// If we are inserting a collection class and the current entry
+@@ -2495,14 +2498,22 @@
  	// next sibling - release current
  	if (where->current) {
 -		where->current->release();
