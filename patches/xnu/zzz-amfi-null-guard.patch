@@ -686,6 +686,15 @@
  }
 --- a/iokit/Kernel/IORegistryEntry.cpp
 +++ b/iokit/Kernel/IORegistryEntry.cpp
+@@ -119,6 +119,6 @@
+ // make atomic
+ 
+-#define PUNLOCK IORecursiveLockUnlock( reserved->fLock )
+-#define PLOCK   IORecursiveLockLock( reserved->fLock )
++#define PUNLOCK do { if (reserved && reserved->fLock) IORecursiveLockUnlock( reserved->fLock ); } while (0)
++#define PLOCK   do { if (reserved && reserved->fLock) IORecursiveLockLock( reserved->fLock ); } while (0)
+ 
+ #define IOREGSPLITTABLES
 @@ -479,14 +479,22 @@
  #define wrap2(type, constant)                                           \
  OSObject *                                                              \
