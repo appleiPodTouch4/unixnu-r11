@@ -912,3 +912,21 @@
  	}
  
  	if ((kSort & fOptions) && !(kSort & dict->fOptions)) {
+--- a/osfmk/kern/lock_mtx.c
++++ b/osfmk/kern/lock_mtx.c
+@@ -1030,6 +1030,7 @@
+ void
+ lck_mtx_lock(lck_mtx_t *lock)
+ {
++	if (__improbable(!lock)) return;
+ 	lck_mtx_lock_fastpath(lock, LCK_MTX_MODE_SLEEPABLE);
+ }
+ 
+@@ -1250,6 +1251,7 @@
+ void
+ lck_mtx_unlock(lck_mtx_t *lock)
+ {
++	if (__improbable(!lock)) return;
+ 	thread_t thread = current_thread();
+ 	uint32_t take_slowpath = 0;
+ 	uint32_t data;
