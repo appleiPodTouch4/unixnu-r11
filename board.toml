@@ -287,6 +287,7 @@ kernel_args = [
   # IOMedia, so setconf() must not wait 60 s in IOFindBSDRoot for media that never
   # appears (the watchdog can reset the phone inside that wait).
   "r11-emmc-root=1",
+  "r11-publish-early=0",
   # "r11-early-emmc=1",  # early probe hangs before the panel; keep off until resolved
   # "offline-apfs-load=1",   # off: superseded by offline-apfs-start, keeps the 608-byte budget
 

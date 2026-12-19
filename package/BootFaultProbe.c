@@ -67,16 +67,21 @@ void boot_progress_capture_bt(char *out, unsigned long capacity) {
  r11_sb_main_slide = slide;
  uint64_t lr = (uint64_t)get_saved_state_lr(state);
  uint64_t frame = (uint64_t)get_saved_state_fp(state);
- uint64_t lr_off = (lr > slide + 0x180000000ULL) ? (lr - slide) : lr;
- unsigned long n = snprintf(out, capacity, "%llx", (unsigned long long)lr_off);
- for (unsigned d = 0; d < 5 && frame && !(frame & 15) && n + 12 < capacity; ++d) {
+ uint64_t addrs[16];
+ unsigned cnt = 0;
+ addrs[cnt++] = (lr > slide + 0x180000000ULL) ? (lr - slide) : lr;
+ for (unsigned d = 0; d < 15 && frame && !(frame & 15) && cnt < 16; ++d) {
   uint64_t pair[2];
   if (copyin(frame, pair, sizeof(pair))) break;
   uint64_t ret = pair[1];
-  uint64_t roff = (ret > slide + 0x180000000ULL) ? (ret - slide) : ret;
-  n += snprintf(out + n, capacity - n, " %llx", (unsigned long long)roff);
+  addrs[cnt++] = (ret > slide + 0x180000000ULL) ? (ret - slide) : ret;
   if (pair[0] <= frame || pair[0] - frame > 1048576) break;
   frame = pair[0];
+ }
+ unsigned start = (cnt > 6) ? 5 : 0;
+ unsigned long n = 0;
+ for (unsigned i = start; i < cnt && n + 12 < capacity; ++i) {
+  n += snprintf(out + n, capacity - n, "%s%llx", (i == start) ? "" : " ", (unsigned long long)addrs[i]);
  }
 }
 

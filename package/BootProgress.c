@@ -1246,6 +1246,31 @@ static void draw(unsigned now) {
               &r11_lsd_tx?r11_lsd_tx:0u, &r11_lsd_rx?r11_lsd_rx:0u,
               r11_ui_ca_ex, r11_ui_ca_st, &r11_bb_ca_rx?r11_bb_ca_rx:0u);
             snprintf(x2,sizeof(x2),"LSD-AB %.82s", r11_lsd_crash[0]?r11_lsd_crash:r11_lsd_reason);
+          } else if (&r11_sb_main_tx && r11_sb_main_tx >= 400) {
+            static uint32_t r11_sb_flip = 0;
+            extern char r11_sb_dst_proc[24] __attribute__((weak_import));
+            snprintf(x1,sizeof(x1),"SB %u/%u m=%u/%u in=%u dst=%.18s brx=%u",
+              &r11_sb_msg_tx?r11_sb_msg_tx:0u, &r11_sb_msg_rx?r11_sb_msg_rx:0u,
+              r11_sb_main_tx, &r11_sb_main_rx?r11_sb_main_rx:0u,
+              &r11_sb_main_in?r11_sb_main_in:0u,
+              (&r11_sb_dst_proc && r11_sb_dst_proc[0])?r11_sb_dst_proc:"-",
+              &r11_bb_ca_rx?r11_bb_ca_rx:0u);
+            if (((++r11_sb_flip >> 2) & 1) == 0) {
+              unsigned is_in = (&r11_sb_main_in && r11_sb_main_in);
+              const char *bt = is_in
+                ? ((&r11_sb_main_bt && r11_sb_main_bt[0]) ? r11_sb_main_bt : "-")
+                : ((&r11_sb_ulock_bt && r11_sb_ulock_bt[0]) ? r11_sb_ulock_bt :
+                   ((&r11_sb_main_bt && r11_sb_main_bt[0]) ? r11_sb_main_bt : "-"));
+              snprintf(x2,sizeof(x2),"%s sl=%llx %.64s",
+                is_in ? "SB-M" : "SB-U",
+                (unsigned long long)(&r11_sb_main_slide?r11_sb_main_slide:0ull), bt);
+            } else {
+              snprintf(x2,sizeof(x2),"SB-S %.24s|%.24s|%.22s id=%u",
+                (&r11_sb_svc && r11_sb_svc[0][0])?r11_sb_svc[0]:"-",
+                (&r11_sb_svc && r11_sb_svc[1][0])?r11_sb_svc[1]:"-",
+                (&r11_sb_svc && r11_sb_svc[2][0])?r11_sb_svc[2]:"-",
+                &r11_sb_last_mid?r11_sb_last_mid:0u);
+            }
           } else {
             snprintf(x1,sizeof(x1),"SB %u/%u m=%u/%u | LSD %u/%u ex=%u brx=%u",
               &r11_sb_msg_tx?r11_sb_msg_tx:0u, &r11_sb_msg_rx?r11_sb_msg_rx:0u,

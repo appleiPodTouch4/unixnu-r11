@@ -429,12 +429,14 @@
  	 * some pages from being write-faulted: immutable pages because by
 --- a/osfmk/ipc/mach_msg.c
 +++ b/osfmk/ipc/mach_msg.c
-@@ -120,6 +120,103 @@
+@@ -120,6 +120,105 @@
  #define offsetof(type, member)  ((size_t)(&((type *)0)->member))
  #endif /* offsetof */
  
 +extern struct proc *current_proc(void);
 +extern char *proc_name_address(struct proc *p);
++extern void *get_bsdtask_info(task_t t);
++char r11_sb_dst_proc[24];
 +uint32_t r11_bb_bs_tx = 0, r11_sb_bs_tx = 0;
 +uint32_t r11_bb_bs_rtn = 0, r11_bb_bs_rerr = 0xffffffffu, r11_bb_bs_rbits = 0;
 +uint32_t r11_sb_bs_rtn = 0, r11_sb_bs_rerr = 0xffffffffu, r11_sb_bs_rbits = 0;
@@ -599,7 +601,7 @@
  	}
  
  	if (sizep) {
-@@ -835,6 +948,57 @@
+@@ -835,6 +950,67 @@
  	if (mr != MACH_MSG_SUCCESS) {
  		return mr;
  	}
@@ -629,6 +631,16 @@
 +						os_atomic_inc(&r11_sb_main_tx, relaxed);
 +						r11_sb_main_mid = (uint32_t)r11_mid;
 +						r11_sb_main_in = 1;
++						{
++							ipc_port_t r11_dp = ikm_header(kmsg)->msgh_remote_port;
++							if (IP_VALID(r11_dp)) {
++								ipc_space_t r11_ds = ip_get_receiver(r11_dp);
++								task_t r11_dt = r11_ds ? r11_ds->is_task : TASK_NULL;
++								void *r11_bdt = r11_dt ? get_bsdtask_info(r11_dt) : NULL;
++								const char *r11_dn = r11_bdt ? proc_name_address(r11_bdt) : NULL;
++								if (r11_dn && r11_dn[0]) strlcpy(r11_sb_dst_proc, r11_dn, sizeof(r11_sb_dst_proc));
++							}
++						}
 +						if (boot_progress_capture_bt) {
 +							boot_progress_capture_bt(r11_sb_main_bt, sizeof(r11_sb_main_bt));
 +						}
