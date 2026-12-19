@@ -173,6 +173,7 @@ kernel_args = [
   "cs_enforcement_disable=1",
   "launchd_unsecure_cache=1",
   "sheng-aks=1",
+  "validation_disables=0x10",
   # boot-progress-sync=0: monitor thread repaints periodically without burning CPU in _bp_line_bg
   # "boot-progress-sync=0",
   # SMP (rmx1971 cpu-area recipe; parsed by drivers/ArmCpu/ArmCpu.cpp):

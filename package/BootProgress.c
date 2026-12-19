@@ -247,9 +247,8 @@ char boot_progress_panic_text[256];
 void boot_progress_panic_msg(const char *msg, unsigned long caller) {
   if (!display.bound || !display.frame) return;
   if (!msg) msg = "(null)";
-  if (!boot_progress_panic_text[0]) {
-    strlcpy(boot_progress_panic_text, msg, sizeof(boot_progress_panic_text));
-  }
+  if (boot_progress_panic_text[0]) return;
+  strlcpy(boot_progress_panic_text, msg, sizeof(boot_progress_panic_text));
   char b[BP_COLS];
   snprintf(b, sizeof(b), "PANIC lr=%016lx", caller);
   bp_line_bg(&display, 18, b, 0xffffffff, 0xffaa0000);
