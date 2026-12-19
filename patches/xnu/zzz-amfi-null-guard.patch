@@ -868,3 +868,38 @@
 +	}
  
  	amode = oflags & O_ACCMODE;
+--- a/libkern/c++/OSArray.cpp
++++ b/libkern/c++/OSArray.cpp
+@@ -99,9 +99,13 @@
+ 	for (unsigned int i = 0; i < theCount; i++) {
+ 		const OSMetaClassBase *newObject = *objects++;
+ 
+ 		if (!newObject) {
+ 			return false;
+ 		}
++		uintptr_t r11_ovt = *(const uintptr_t *)newObject;
++		if (r11_ovt < 0xfffffff004000000ULL || r11_ovt >= 0xfffffff010000000ULL) {
++			continue;
++		}
+ 
+ 		array[count++].reset(newObject, OSRetain);
+ 	}
+--- a/libkern/c++/OSDictionary.cpp
++++ b/libkern/c++/OSDictionary.cpp
+@@ -208,7 +208,16 @@
+ 	count = dict->count;
+ 	for (unsigned int i = 0; i < count; i++) {
++		const void *r11_k = dict->dictionary[i].key.get();
++		const void *r11_v = dict->dictionary[i].value.get();
++		uintptr_t r11_kv = r11_k ? *(const uintptr_t *)r11_k : 0;
++		uintptr_t r11_vv = r11_v ? *(const uintptr_t *)r11_v : 0;
++		if (r11_kv < 0xfffffff004000000ULL || r11_kv >= 0xfffffff010000000ULL ||
++		    r11_vv < 0xfffffff004000000ULL || r11_vv >= 0xfffffff010000000ULL) {
++			count = i;
++			break;
++		}
+ 		dictionary[i].key = dict->dictionary[i].key;
+ 		dictionary[i].value = dict->dictionary[i].value;
+ 	}
+ 
+ 	if ((kSort & fOptions) && !(kSort & dict->fOptions)) {

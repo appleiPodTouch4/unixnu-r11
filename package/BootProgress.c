@@ -244,19 +244,23 @@ extern volatile unsigned int qcom_emmc_c6_bw __attribute__((weak_import));
 // The panic screen (scripts/xnu-panic-screen.c) also copies the formatted panic message here (first panic only, NUL-terminated):
 // a panic on a secondary core parks just that core, the next swap paints over the panic screen, and the live banner keeps the text.
 char boot_progress_panic_text[256];
+static unsigned long boot_progress_panic_caller = 0;
 void boot_progress_panic_msg(const char *msg, unsigned long caller) {
   if (!display.bound || !display.frame) return;
   if (!msg) msg = "(null)";
-  if (boot_progress_panic_text[0]) return;
-  strlcpy(boot_progress_panic_text, msg, sizeof(boot_progress_panic_text));
+  if (!boot_progress_panic_text[0]) {
+    strlcpy(boot_progress_panic_text, msg, sizeof(boot_progress_panic_text));
+    boot_progress_panic_caller = caller;
+  }
+  const char *show = boot_progress_panic_text;
   char b[BP_COLS];
-  snprintf(b, sizeof(b), "PANIC lr=%016lx", caller);
+  snprintf(b, sizeof(b), "PANIC lr=%016lx", boot_progress_panic_caller);
   bp_line_bg(&display, 18, b, 0xffffffff, 0xffaa0000);
-  size_t len = strlen(msg);
+  size_t len = strlen(show);
   for (unsigned r = 0; r < 3; ++r) {
     size_t off = (size_t)r * 80u;
     if (off >= len) break;
-    snprintf(b, sizeof(b), "%.80s", msg + off);
+    snprintf(b, sizeof(b), "%.80s", show + off);
     bp_line_bg(&display, 19 + r, b, 0xffffffff, 0xff880000);
   }
   if (exit_records.reason[0]) {
