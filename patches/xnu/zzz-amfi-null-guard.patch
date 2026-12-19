@@ -686,7 +686,62 @@
  }
 --- a/iokit/Kernel/IORegistryEntry.cpp
 +++ b/iokit/Kernel/IORegistryEntry.cpp
-@@ -731,8 +731,15 @@
+@@ -479,14 +479,22 @@
+ #define wrap2(type, constant)                                           \
+ OSObject *                                                              \
+ IORegistryEntry::copyProperty( type * aKey) constant                    \
+ {                                                                       \
++    if (!this) return NULL;                                             \
++    uintptr_t r11_svt = *(const uintptr_t *)this;                       \
++    if (r11_svt < 0xfffffff004000000ULL || r11_svt >= 0xfffffff010000000ULL) return NULL; \
+     OSObject *	obj;                                                    \
+                                                                         \
+     PLOCK;                                                              \
+     obj = getProperty( aKey );                                          \
+-    if( obj)                                                            \
+-	obj->retain();                                                  \
++    if( obj) {                                                          \
++        uintptr_t r11_ovt = *(const uintptr_t *)obj;                    \
++        if (r11_ovt >= 0xfffffff004000000ULL && r11_ovt < 0xfffffff010000000ULL) \
++            obj->retain();                                              \
++        else                                                            \
++            obj = NULL;                                                 \
++    }                                                                   \
+     PUNLOCK;                                                            \
+                                                                         \
+     return( obj );                                                      \
+ }
+@@ -544,6 +553,10 @@
+ {
+ //    setProperty( getRetainCount(), 32, "__retain" );
+ 
++	if (!this || !getPropertyTable()) return false;
++	uintptr_t r11_pt = *(const uintptr_t *)getPropertyTable();
++	if (r11_pt < 0xfffffff004000000ULL || r11_pt >= 0xfffffff010000000ULL) return false;
++
+ 	PLOCK;
+ 	OSCollection *snapshotProperties = getPropertyTable()->copyCollection();
+ 	PUNLOCK;
+@@ -560,6 +573,10 @@
+ OSArray *
+ IORegistryEntry::copyPropertyKeys(void) const
+ {
++	if (!this || !getPropertyTable()) return NULL;
++	uintptr_t r11_pt = *(const uintptr_t *)getPropertyTable();
++	if (r11_pt < 0xfffffff004000000ULL || r11_pt >= 0xfffffff010000000ULL) return NULL;
++
+ 	PLOCK;
+ 	OSArray * keys = getPropertyTable()->copyKeys();
+ 	PUNLOCK;
+@@ -575,4 +592,7 @@
+ 	PLOCK;
++	if (!this || !getPropertyTable() ||
++	    *(const uintptr_t *)getPropertyTable() < 0xfffffff004000000ULL ||
++	    *(const uintptr_t *)getPropertyTable() >= 0xfffffff010000000ULL) { PUNLOCK; return NULL; }
+ 	dict = OSDictionary::withDictionary( getPropertyTable(),
+ 	    getPropertyTable()->getCapacity());
+ 	PUNLOCK;
+@@ -731,8 +752,15 @@
  OSObject *
  IORegistryEntry::getProperty( const OSSymbol * aKey) const
  {
