@@ -325,11 +325,21 @@
 +		}
  		IOFreeType(owner, IOUserClientOwner);
  	}
-@@ -4355,6 +4355,22 @@
+@@ -4355,6 +4355,30 @@
  		}
  #endif
- 		res = service->newUserClient( owningTask, (void *) owningTask,
- 		    connect_type, propertiesDict, &client );
+-		res = service->newUserClient( owningTask, (void *) owningTask,
+-		    connect_type, propertiesDict, &client );
++		{
++			const OSMetaClass *r11_smc = service ? service->getMetaClass() : NULL;
++			const char *r11_scn = r11_smc ? r11_smc->getClassName() : NULL;
++			if (r11_scn && strncmp(r11_scn, "CoreAnalytics", 13) == 0) {
++				res = kIOReturnUnsupported;
++			} else {
++				res = service->newUserClient( owningTask, (void *) owningTask,
++				    connect_type, propertiesDict, &client );
++			}
++		}
 +		{
 +			proc_t cp = (proc_t)get_bsdtask_info(owningTask);
 +			char pname[17] = {};
