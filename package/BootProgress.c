@@ -483,6 +483,18 @@ extern volatile uint64_t native_legacy_frame_color_other[8] __attribute__((weak_
 extern volatile uint32_t native_legacy_transfer_calls __attribute__((weak_import));
 extern volatile int native_legacy_transfer_status __attribute__((weak_import));
 extern volatile uint32_t native_legacy_retirement_calls __attribute__((weak_import));
+struct BootR11TouchTelemetry {
+  uint32_t touch_state, power_step, touch_i2c_nacks, touch_i2c_timeouts;
+  uint32_t touch_last_err, touch_fail_step;
+  uint32_t touch_polls, touch_active_frames, touch_gpio_irq_rst, touch_last_xy_slots;
+  uint32_t touch_last_raw0, touch_last_raw1;
+  uint32_t f01_ctrl, f01_data, f12_query, f12_ctrl, f12_data, d1_addr, d1_present;
+  uint32_t f01_status, f01_ctrl_rb, fw_id, irq_asserts;
+  uint32_t hid_meta_status, hid_btn_opens, hid_touch_opens, hid_touch_open_now;
+  uint32_t hid_touch_events, hid_touch_downs, hid_touch_ups, hid_btn_events;
+  uint32_t hid_last_xy, hid_queue_enqueued, hid_queue_dropped, hid_ent_fail;
+};
+extern volatile struct BootR11TouchTelemetry gR11TouchTelemetry __attribute__((weak_import));
 extern volatile uint32_t native_legacy_guard_slot __attribute__((weak_import));
 extern volatile uint32_t native_legacy_prepare_calls __attribute__((weak_import));
 extern volatile uint32_t native_legacy_prepare_reason __attribute__((weak_import));
@@ -2160,6 +2172,21 @@ static void crash_banner(unsigned now) {
         (unsigned long long)(&native_legacy_frame_color_counts?native_legacy_frame_color_counts[ci][1]:0),
         (unsigned long long)(&native_legacy_frame_color_other?native_legacy_frame_color_other[ci]:0));
     }
+  }
+  if(&gR11TouchTelemetry) {
+    const volatile struct BootR11TouchTelemetry *tt=&gR11TouchTelemetry;
+    snprintf(rows[n++],120,"TOUCH st=%x p=%u q=%x/%x f01=%x/%x f12=%x/%x d1=%x fw=%x n=%u t=%u e=%x/%x",
+      tt->touch_state,tt->power_step,tt->touch_gpio_irq_rst>>16,tt->irq_asserts,
+      tt->f01_ctrl,tt->f01_data,tt->f12_ctrl,tt->f12_data,tt->d1_addr,tt->fw_id,
+      tt->touch_i2c_nacks,tt->touch_i2c_timeouts,tt->touch_fail_step,tt->touch_last_err);
+    snprintf(rows[n++],120,"TCH2  pc=%u s=%04x c=%04x q8=%08x f0=%08x/%08x",
+      tt->touch_polls,tt->f01_status,tt->f01_ctrl_rb,tt->d1_present,
+      tt->touch_last_raw0,tt->touch_last_raw1);
+    snprintf(rows[n++],120,"HID   m=%x b=%u t=%u/%u e=%u d=%u u=%u q=%u/%u ef=%u xy=%u,%u r=%x",
+      tt->hid_meta_status,tt->hid_btn_opens,tt->hid_touch_opens,tt->hid_touch_open_now,
+      tt->hid_touch_events,tt->hid_touch_downs,tt->hid_touch_ups,
+      tt->hid_queue_enqueued,tt->hid_queue_dropped,tt->hid_ent_fail,
+      tt->hid_last_xy>>16,tt->hid_last_xy&0xffffu,tt->touch_last_raw0);
   }
   // GPU CPU-cache maintenance (all passes: submissions, completions, allocations) since the last paint and in total, per submission,
   // the longest single pass and how much memory user BOs hold write-combined.

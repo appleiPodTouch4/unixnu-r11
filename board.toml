@@ -51,6 +51,7 @@ archives = [
   "build-libpthread-kernel.py",
   "build-r11-block.py",
   "build-r11-legacy-display.py",
+  "build-r11-touch.py",
 ]
 
 [device_tree]

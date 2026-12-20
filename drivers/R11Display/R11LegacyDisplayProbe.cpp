@@ -26,6 +26,7 @@ IOService *native_keyevents_allocate(void);
 extern int boot_progress_prepare_scanout(void) __attribute__((weak_import));
 extern void boot_progress_cancel_scanout(void) __attribute__((weak_import));
 extern void boot_progress_stage(const char *) __attribute__((weak_import));
+extern void r11_touch_start(void) __attribute__((weak_import));
 extern char boot_progress_ext[8][48];
 
 // BootProgress panel counters (strong definitions overriding weak BootProgressStubs.c)
@@ -536,6 +537,7 @@ void native_legacy_display_late_probe(void) {
         activeLegacyDisplay = display;
         native_legacy_workloop = (uintptr_t)display->getWorkLoop();
         native_legacy_stage = 10;
+        if (r11_touch_start) r11_touch_start();
         OSSafeReleaseNULL(armIo);
         return;
     }
