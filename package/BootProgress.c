@@ -1227,9 +1227,24 @@ static void draw(unsigned now) {
         extern uint32_t r11_nd_rx __attribute__((weak_import));
         extern uint64_t r11_sb_main_slide __attribute__((weak_import));
         extern void boot_progress_thread_pc(void *, uint64_t *, uint64_t *) __attribute__((weak_import));
-        extern char r11_sb_main_bt[96] __attribute__((weak_import));
+        extern char r11_sb_main_bt[112] __attribute__((weak_import));
         extern uint32_t r11_sb_last_mid __attribute__((weak_import));
         extern char r11_sb_svc[3][32] __attribute__((weak_import));
+        extern uint32_t r11_prf_tx __attribute__((weak_import));
+        extern uint32_t r11_prf_rx __attribute__((weak_import));
+        extern uint32_t r11_prf_sync_tx __attribute__((weak_import));
+        extern uint32_t r11_prf_in __attribute__((weak_import));
+        extern uint32_t r11_prf_opens __attribute__((weak_import));
+        extern uint32_t r11_prf_pid __attribute__((weak_import));
+        extern uint32_t r11_prf_spawns __attribute__((weak_import));
+        extern uint32_t r11_prf_ulock_n __attribute__((weak_import));
+        extern uint64_t r11_prf_slide __attribute__((weak_import));
+        extern char r11_prf_dst[24] __attribute__((weak_import));
+        extern char r11_prf_last_dst[24] __attribute__((weak_import));
+        extern char r11_prf_bt[112] __attribute__((weak_import));
+        extern char r11_prf_ulock_bt[112] __attribute__((weak_import));
+        extern char r11_prf_path[80] __attribute__((weak_import));
+        extern char r11_prf_svc[2][32] __attribute__((weak_import));
         if(r11_sb_crash[0] || r11_sb_reason[0] || (&r11_bb_bs_tx && r11_bb_bs_tx) || (&r11_sb_bs_tx && r11_sb_bs_tx) || r11_mfb_calls || r11_surf_calls) {
           const char *btp = strnstr(r11_sb_crash, "+", sizeof(r11_sb_crash));
           if(r11_sb_crash[0] || r11_sb_reason[0]) {
@@ -1249,27 +1264,44 @@ static void draw(unsigned now) {
           } else if (&r11_sb_main_tx && r11_sb_main_tx >= 400) {
             static uint32_t r11_sb_flip = 0;
             extern char r11_sb_dst_proc[24] __attribute__((weak_import));
-            snprintf(x1,sizeof(x1),"SB %u/%u m=%u/%u in=%u dst=%.18s brx=%u",
-              &r11_sb_msg_tx?r11_sb_msg_tx:0u, &r11_sb_msg_rx?r11_sb_msg_rx:0u,
-              r11_sb_main_tx, &r11_sb_main_rx?r11_sb_main_rx:0u,
-              &r11_sb_main_in?r11_sb_main_in:0u,
-              (&r11_sb_dst_proc && r11_sb_dst_proc[0])?r11_sb_dst_proc:"-",
-              &r11_bb_ca_rx?r11_bb_ca_rx:0u);
-            if (((++r11_sb_flip >> 2) & 1) == 0) {
+            unsigned ph = ((++r11_sb_flip) >> 1) % 3;
+            if (ph == 0) {
+              snprintf(x1,sizeof(x1),"SB %u/%u m=%u/%u in=%u dst=%.18s brx=%u",
+                &r11_sb_msg_tx?r11_sb_msg_tx:0u, &r11_sb_msg_rx?r11_sb_msg_rx:0u,
+                r11_sb_main_tx, &r11_sb_main_rx?r11_sb_main_rx:0u,
+                &r11_sb_main_in?r11_sb_main_in:0u,
+                (&r11_sb_dst_proc && r11_sb_dst_proc[0])?r11_sb_dst_proc:"-",
+                &r11_bb_ca_rx?r11_bb_ca_rx:0u);
               unsigned is_in = (&r11_sb_main_in && r11_sb_main_in);
               const char *bt = is_in
                 ? ((&r11_sb_main_bt && r11_sb_main_bt[0]) ? r11_sb_main_bt : "-")
                 : ((&r11_sb_ulock_bt && r11_sb_ulock_bt[0]) ? r11_sb_ulock_bt :
                    ((&r11_sb_main_bt && r11_sb_main_bt[0]) ? r11_sb_main_bt : "-"));
-              snprintf(x2,sizeof(x2),"%s sl=%llx %.64s",
+              snprintf(x2,sizeof(x2),"%s sl=%llx %.68s",
                 is_in ? "SB-M" : "SB-U",
                 (unsigned long long)(&r11_sb_main_slide?r11_sb_main_slide:0ull), bt);
+            } else if (ph == 1) {
+              snprintf(x1,sizeof(x1),"PRF p=%u sp=%u %u/%u s=%u in=%u d=%.14s/%.14s",
+                &r11_prf_pid?r11_prf_pid:0u, &r11_prf_spawns?r11_prf_spawns:0u,
+                &r11_prf_tx?r11_prf_tx:0u, &r11_prf_rx?r11_prf_rx:0u,
+                &r11_prf_sync_tx?r11_prf_sync_tx:0u, &r11_prf_in?r11_prf_in:0u,
+                (&r11_prf_dst && r11_prf_dst[0])?r11_prf_dst:"-",
+                (&r11_prf_last_dst && r11_prf_last_dst[0])?r11_prf_last_dst:"-");
+              unsigned pin = (&r11_prf_in && r11_prf_in);
+              const char *pbt = pin
+                ? ((&r11_prf_bt && r11_prf_bt[0]) ? r11_prf_bt : "-")
+                : ((&r11_prf_ulock_bt && r11_prf_ulock_bt[0]) ? r11_prf_ulock_bt :
+                   ((&r11_prf_bt && r11_prf_bt[0]) ? r11_prf_bt : "-"));
+              snprintf(x2,sizeof(x2),"%s sl=%llx %.66s",
+                pin ? "PRF-M" : "PRF-U",
+                (unsigned long long)(&r11_prf_slide?r11_prf_slide:0ull), pbt);
             } else {
-              snprintf(x2,sizeof(x2),"SB-S %.24s|%.24s|%.22s id=%u",
-                (&r11_sb_svc && r11_sb_svc[0][0])?r11_sb_svc[0]:"-",
-                (&r11_sb_svc && r11_sb_svc[1][0])?r11_sb_svc[1]:"-",
-                (&r11_sb_svc && r11_sb_svc[2][0])?r11_sb_svc[2]:"-",
-                &r11_sb_last_mid?r11_sb_last_mid:0u);
+              snprintf(x1,sizeof(x1),"PRF op=%u u=%u %.28s|%.28s",
+                &r11_prf_opens?r11_prf_opens:0u, &r11_prf_ulock_n?r11_prf_ulock_n:0u,
+                (&r11_prf_svc && r11_prf_svc[0][0])?r11_prf_svc[0]:"-",
+                (&r11_prf_svc && r11_prf_svc[1][0])?r11_prf_svc[1]:"-");
+              snprintf(x2,sizeof(x2),"PRF-OP %.76s",
+                (&r11_prf_path && r11_prf_path[0])?r11_prf_path:"-");
             }
           } else {
             snprintf(x1,sizeof(x1),"SB %u/%u m=%u/%u | LSD %u/%u ex=%u brx=%u",

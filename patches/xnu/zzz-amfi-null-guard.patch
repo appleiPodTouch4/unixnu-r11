@@ -17,7 +17,7 @@
 +
  	kern_return_t ret = KERN_NOT_SUPPORTED;
  
-@@ -4535,5 +4535,9 @@
+@@ -4535,5 +4539,9 @@
  	 * monitor itself.
  	 */
 +	if (amfi == NULL) {
@@ -27,7 +27,7 @@
  	if (platform_supports_reconstitution == false) {
  #if CODE_SIGNING_MONITOR
  		if (csm_enabled() == true) {
-@@ -4714,7 +4718,10 @@
+@@ -4714,7 +4722,10 @@
  #endif
  
  	tmp_blob.csb_flags = cs_flags;
@@ -38,7 +38,7 @@
  
  	if (tmp_blob.csb_flags & CS_PLATFORM_BINARY) {
  		tmp_blob.csb_platform_binary = 1;
-@@ -5708,6 +5708,17 @@
+@@ -5708,6 +5719,17 @@
  	kern_return_t kr;
  
  	if (blob->csb_hash_pageshift <= PAGE_SHIFT) {
@@ -56,7 +56,7 @@
 +		}
 +	}
  	if (PAGE_SHIFT != 12 || blob->csb_hash_pageshift != 14 || cd == NULL || md == NULL ||
-@@ -5875,6 +5875,19 @@
+@@ -5875,6 +5897,19 @@
  #if defined(XNU_NATIVE_CS_HASH_CACHE) && XNU_NATIVE_CS_HASH_CACHE
  			if (PAGE_SHIFT == 12 && blob->csb_hash_pageshift == 14) {
 +				if (blob->csb_native4k_hashes == NULL) {
@@ -76,7 +76,7 @@
  				if ((offset & PAGE_MASK) || offset >= codeLimit ||
  				    blob->csb_native4k_hashes == NULL ||
  				    index >= blob->csb_native4k_hash_count ||
-@@ -6170,17 +6170,40 @@
+@@ -6170,17 +6205,40 @@
 +uint32_t cs_text_fixup_offhit;
 +uint32_t cs_text_fixup_namehit;
 +uint32_t cs_text_fixup_valword;
@@ -182,7 +182,7 @@
 +	}
  	proc_t proc = (proc_t)get_bsdtask_info(task);
  
-@@ -1520,6 +1520,9 @@
+@@ -1520,6 +1527,9 @@
  	/* Validate input arguments */
  	if (task == kernel_task || entitlement == NULL) {
  		return false;
@@ -192,7 +192,7 @@
 +	}
  	proc_t proc = (proc_t)get_bsdtask_info(task);
  
-@@ -1553,6 +1553,13 @@
+@@ -1553,6 +1563,13 @@
  	/* Validate input arguments */
  	if (task == kernel_task || entitlement == NULL) {
  		return NULL;
@@ -262,7 +262,7 @@
  
  	if ((uc = OSDynamicCast(IOUserClient, obj))) {
  		if (1 == OSDecrementAtomic(&uc->__ipc) && uc->isInactive()) {
-@@ -681,6 +681,13 @@
+@@ -681,6 +701,13 @@
  	IOUserNotification * notify;
  	IOUserServerCheckInToken * token;
  
@@ -276,7 +276,7 @@
  	if (!IOMachPort::noMoreSendersForObject( obj, type, mscount )) {
  		return kIOReturnNotReady;
  	}
-@@ -1501,7 +1501,30 @@
+@@ -1501,7 +1528,30 @@
  	/* Validate input arguments */
  	if (task == kernel_task || entitlement == NULL) {
  		return NULL;
@@ -307,7 +307,7 @@
 +	}
  
  	kern_return_t ret = amfi->OSEntitlements.copyEntitlementAsOSObjectWithProc(
-@@ -1747,14 +1747,17 @@
+@@ -1747,14 +1797,17 @@
  		uc = owner->uc;
  		queue_remove(taskque, owner, IOUserClientOwner *, taskLink);
 +		uintptr_t r11_uvt = uc ? *(const uintptr_t *)uc : 0;
@@ -325,7 +325,7 @@
 +		}
  		IOFreeType(owner, IOUserClientOwner);
  	}
-@@ -4355,6 +4355,30 @@
+@@ -4355,6 +4408,30 @@
  		}
  #endif
 -		res = service->newUserClient( owningTask, (void *) owningTask,
@@ -358,7 +358,7 @@
 +		}
  
  		if (propertiesDict) {
-@@ -5031,8 +5031,32 @@
+@@ -5031,8 +5108,32 @@
 +	bool r11_is_mfb = false, r11_is_surf = false;
 +	{
 +		const OSMetaClass *mc = client->getMetaClass();
@@ -429,14 +429,24 @@
  	 * some pages from being write-faulted: immutable pages because by
 --- a/osfmk/ipc/mach_msg.c
 +++ b/osfmk/ipc/mach_msg.c
-@@ -120,6 +120,105 @@
+@@ -120,6 +120,115 @@
  #define offsetof(type, member)  ((size_t)(&((type *)0)->member))
  #endif /* offsetof */
  
 +extern struct proc *current_proc(void);
 +extern char *proc_name_address(struct proc *p);
 +extern void *get_bsdtask_info(task_t t);
++extern int proc_pid(struct proc *p);
++extern uint64_t r11_sb_main_slide;
++extern void boot_progress_capture_bt_ex(char *, unsigned long, unsigned, uint64_t *) __attribute__((weak_import));
 +char r11_sb_dst_proc[24];
++uint32_t r11_prf_tx = 0, r11_prf_rx = 0, r11_prf_sync_tx = 0, r11_prf_in = 0;
++uint32_t r11_prf_opens = 0, r11_prf_pid = 0, r11_prf_spawns = 0, r11_prf_ulock_n = 0;
++uintptr_t r11_prf_sync_th = 0;
++uint64_t r11_prf_slide = 0;
++char r11_prf_dst[24], r11_prf_last_dst[24];
++char r11_prf_bt[112], r11_prf_ulock_bt[112], r11_prf_path[80];
++char r11_prf_svc[2][32];
 +uint32_t r11_bb_bs_tx = 0, r11_sb_bs_tx = 0;
 +uint32_t r11_bb_bs_rtn = 0, r11_bb_bs_rerr = 0xffffffffu, r11_bb_bs_rbits = 0;
 +uint32_t r11_sb_bs_rtn = 0, r11_sb_bs_rerr = 0xffffffffu, r11_sb_bs_rbits = 0;
@@ -450,7 +460,7 @@
 +char r11_lsd_path[72];
 +uintptr_t r11_sb_main_th = 0, r11_sb_ulock_owner = 0;
 +char r11_sb_ulock_bt[96], r11_lsd_bt[64];
-+char r11_sb_main_bt[96];
++char r11_sb_main_bt[112];
 +char r11_sb_svc[3][32], r11_lsd_svc[2][32];
 +static void
 +r11_note_svc2(mach_vm_address_t addr, mach_msg_size_t sz, char dst[2][32])
@@ -535,7 +545,7 @@
  /*
   * Forward declarations - kernel internal routines
   */
-@@ -354,10 +420,65 @@
+@@ -354,10 +463,70 @@
  			*oqos = kmsg->ikm_qos_override;
  		}
  		ipc_kmsg_add_trailer(kmsg, space, option64, self, seqno, FALSE, context);
@@ -576,6 +586,11 @@
 +					os_atomic_inc(&r11_nd_rx, relaxed);
 +				} else if (r11_rpn && r11_rpn[0] == 'l' && strcmp(r11_rpn, "lsd") == 0) {
 +					os_atomic_inc(&r11_lsd_rx, relaxed);
++				} else if (r11_rpn && r11_rpn[0] == 'p' && strcmp(r11_rpn, "profiled") == 0) {
++					os_atomic_inc(&r11_prf_rx, relaxed);
++					if ((uintptr_t)self == r11_prf_sync_th) {
++						r11_prf_in = 0;
++					}
 +				}
 +			}
 +			if (r11_mid >= 40000 && r11_mid < 41000) {
@@ -601,10 +616,11 @@
  	}
  
  	if (sizep) {
-@@ -835,6 +950,67 @@
+@@ -835,20 +1004,111 @@
  	if (mr != MACH_MSG_SUCCESS) {
  		return mr;
  	}
++	int r11_is_sb_main = 0, r11_is_prf = 0;
 +	{
 +		struct proc *r11_p = current_proc();
 +		const char *r11_pn = r11_p ? proc_name_address(r11_p) : NULL;
@@ -617,6 +633,15 @@
 +				if (boot_progress_capture_bt) {
 +					boot_progress_capture_bt(r11_lsd_bt, sizeof(r11_lsd_bt));
 +				}
++			} else if (!is_sb && !is_bb && r11_pn[0] == 'p' && strcmp(r11_pn, "profiled") == 0) {
++				int ppid = proc_pid(r11_p);
++				if (ppid > 0 && (uint32_t)ppid != r11_prf_pid) {
++					r11_prf_pid = (uint32_t)ppid;
++					os_atomic_inc(&r11_prf_spawns, relaxed);
++				}
++				os_atomic_inc(&r11_prf_tx, relaxed);
++				r11_note_svc2(msg_addr, msg_send_size, r11_prf_svc);
++				r11_is_prf = 1;
 +			}
 +			if (is_sb || is_bb) {
 +				mach_msg_id_t r11_mid = ikm_header(kmsg)->msgh_id;
@@ -631,17 +656,10 @@
 +						os_atomic_inc(&r11_sb_main_tx, relaxed);
 +						r11_sb_main_mid = (uint32_t)r11_mid;
 +						r11_sb_main_in = 1;
-+						{
-+							ipc_port_t r11_dp = ikm_header(kmsg)->msgh_remote_port;
-+							if (IP_VALID(r11_dp)) {
-+								ipc_space_t r11_ds = ip_get_receiver(r11_dp);
-+								task_t r11_dt = r11_ds ? r11_ds->is_task : TASK_NULL;
-+								void *r11_bdt = r11_dt ? get_bsdtask_info(r11_dt) : NULL;
-+								const char *r11_dn = r11_bdt ? proc_name_address(r11_bdt) : NULL;
-+								if (r11_dn && r11_dn[0]) strlcpy(r11_sb_dst_proc, r11_dn, sizeof(r11_sb_dst_proc));
-+							}
-+						}
-+						if (boot_progress_capture_bt) {
++						r11_is_sb_main = 1;
++						if (boot_progress_capture_bt_ex) {
++							boot_progress_capture_bt_ex(r11_sb_main_bt, sizeof(r11_sb_main_bt), 10, &r11_sb_main_slide);
++						} else if (boot_progress_capture_bt) {
 +							boot_progress_capture_bt(r11_sb_main_bt, sizeof(r11_sb_main_bt));
 +						}
 +					}
@@ -669,6 +687,47 @@
  
  	KERNEL_DEBUG_CONSTANT(MACHDBG_CODE(DBG_MACH_IPC, MACH_IPC_KMSG_LINK) | DBG_FUNC_NONE,
  	    (uintptr_t)msg_addr,
+ 	    VM_KERNEL_ADDRPERM((uintptr_t)kmsg),
+ 	    0, 0, 0);
+ 
+ 	/* holding kmsg ref */
+ 	mr = ipc_kmsg_copyin_from_user(kmsg, space, map, priority,
+ 	    &option64,         /* may add MACH64_SEND_ALWAYS option */
+ 	    filter_nonfatal);
+ 
+ 	if (mr != MACH_MSG_SUCCESS) {
+ 		ipc_kmsg_free(kmsg);
+ 		return mr;
+ 	}
++	if (r11_is_sb_main || r11_is_prf) {
++		ipc_port_t r11_dp = ikm_header(kmsg)->msgh_remote_port;
++		const char *r11_dn = NULL;
++		if ((uintptr_t)r11_dp >= 0xffff000000000000ULL && ip_in_a_space(r11_dp)) {
++			ipc_space_t r11_ds = r11_dp->ip_receiver;
++			task_t r11_dt = ((uintptr_t)r11_ds >= 0xffff000000000000ULL) ? r11_ds->is_task : TASK_NULL;
++			void *r11_bdt = ((uintptr_t)r11_dt >= 0xffff000000000000ULL) ? get_bsdtask_info(r11_dt) : NULL;
++			r11_dn = ((uintptr_t)r11_bdt >= 0xffff000000000000ULL) ? proc_name_address(r11_bdt) : NULL;
++		}
++		if (r11_is_sb_main && r11_dn && r11_dn[0]) {
++			strlcpy(r11_sb_dst_proc, r11_dn, sizeof(r11_sb_dst_proc));
++		}
++		if (r11_is_prf) {
++			if (r11_dn && r11_dn[0] && strcmp(r11_dn, "profiled") != 0) {
++				strlcpy(r11_prf_last_dst, r11_dn, sizeof(r11_prf_last_dst));
++			}
++			if (option64 & (MACH_RCV_MSG | MACH64_RCV_SYNC_WAIT)) {
++				os_atomic_inc(&r11_prf_sync_tx, relaxed);
++				r11_prf_sync_th = (uintptr_t)current_thread();
++				r11_prf_in = 1;
++				if (r11_dn && r11_dn[0]) strlcpy(r11_prf_dst, r11_dn, sizeof(r11_prf_dst));
++				if (boot_progress_capture_bt_ex) {
++					boot_progress_capture_bt_ex(r11_prf_bt, sizeof(r11_prf_bt), 4, &r11_prf_slide);
++				}
++			}
++		}
++	}
+ 
+ 	mr = ipc_kmsg_send(kmsg, option64, msg_timeout);
 --- a/security/mac_base.c
 +++ b/security/mac_base.c
 @@ -1616,6 +1616,18 @@
@@ -742,7 +801,7 @@
                                                                          \
      return( obj );                                                      \
  }
-@@ -544,6 +553,10 @@
+@@ -544,6 +552,10 @@
  {
  //    setProperty( getRetainCount(), 32, "__retain" );
  
@@ -753,7 +812,7 @@
  	PLOCK;
  	OSCollection *snapshotProperties = getPropertyTable()->copyCollection();
  	PUNLOCK;
-@@ -560,6 +573,10 @@
+@@ -560,6 +572,10 @@
  OSArray *
  IORegistryEntry::copyPropertyKeys(void) const
  {
@@ -764,7 +823,7 @@
  	PLOCK;
  	OSArray * keys = getPropertyTable()->copyKeys();
  	PUNLOCK;
-@@ -575,4 +592,7 @@
+@@ -575,4 +591,7 @@
  	PLOCK;
 +	if (!this || !getPropertyTable() ||
 +	    *(const uintptr_t *)getPropertyTable() < 0xfffffff004000000ULL ||
@@ -772,7 +831,7 @@
  	dict = OSDictionary::withDictionary( getPropertyTable(),
  	    getPropertyTable()->getCapacity());
  	PUNLOCK;
-@@ -731,8 +752,15 @@
+@@ -731,8 +750,15 @@
  OSObject *
  IORegistryEntry::getProperty( const OSSymbol * aKey) const
  {
@@ -788,7 +847,7 @@
  	PLOCK;
  	obj = getPropertyTable()->getObject( aKey );
  	PUNLOCK;
-@@ -743,6 +754,13 @@
+@@ -743,6 +769,13 @@
  void
  IORegistryEntry::removeProperty( const OSSymbol * aKey)
  {
@@ -802,7 +861,7 @@
  	PLOCK;
  	getPropertyTable()->removeObject( aKey );
  	PUNLOCK;
-@@ -758,6 +776,13 @@
+@@ -758,6 +791,13 @@
  bool
  IORegistryEntry::setProperty( const OSSymbol * aKey, OSObject * anObject)
  {
@@ -816,7 +875,7 @@
  	bool ret = false;
  
  	// If we are inserting a collection class and the current entry
-@@ -2495,14 +2498,22 @@
+@@ -2495,14 +2535,22 @@
  	// next sibling - release current
  	if (where->current) {
 -		where->current->release();
@@ -843,24 +902,39 @@
  	}
 --- a/bsd/kern/sys_ulock.c
 +++ b/bsd/kern/sys_ulock.c
-@@ -491,6 +491,16 @@
+@@ -491,6 +491,31 @@
  	int ret = 0;
  	thread_t self = current_thread();
  	ulk_t key;
 +	{
 +		extern uintptr_t r11_sb_main_th;
 +		extern void boot_progress_capture_bt(char *, unsigned long) __attribute__((weak_import));
++		extern void boot_progress_capture_bt_ex(char *, unsigned long, unsigned, uint64_t *) __attribute__((weak_import));
 +		extern char r11_sb_ulock_bt[96];
++		extern char r11_prf_ulock_bt[112];
++		extern uint32_t r11_prf_ulock_n;
++		extern uint64_t r11_prf_slide;
++		extern struct proc *current_proc(void);
++		extern char *proc_name_address(struct proc *p);
 +		if (r11_sb_main_th && (uintptr_t)self == r11_sb_main_th) {
 +			if (boot_progress_capture_bt) {
 +				boot_progress_capture_bt(r11_sb_ulock_bt, sizeof(r11_sb_ulock_bt));
++			}
++		} else {
++			struct proc *r11_up = current_proc();
++			const char *r11_un = r11_up ? proc_name_address(r11_up) : NULL;
++			if (r11_un && r11_un[0] == 'p' && strcmp(r11_un, "profiled") == 0) {
++				r11_prf_ulock_n++;
++				if (boot_progress_capture_bt_ex) {
++					boot_progress_capture_bt_ex(r11_prf_ulock_bt, sizeof(r11_prf_ulock_bt), 0, &r11_prf_slide);
++				}
 +			}
 +		}
 +	}
  
  	/* involved threads - each variable holds +1 ref if not null */
  	thread_t owner_thread   = THREAD_NULL;
-@@ -664,6 +675,13 @@
+@@ -664,6 +689,13 @@
  			/* HACK: don't bail on MACH_PORT_DEAD, to avoid blowing up the no-tsd pthread lock */
  			ret = 0;
  		}
@@ -876,7 +950,7 @@
  		/*
 --- a/bsd/vfs/vfs_syscalls.c
 +++ b/bsd/vfs/vfs_syscalls.c
-@@ -4614,5 +4614,22 @@
+@@ -4614,5 +4614,34 @@
  	vnode_t authvp = NULLVP;
  
  	oflags = uflags;
@@ -893,6 +967,18 @@
 +				    strnstr(r11_pb, "SystemGroup", r11_pl) || strnstr(r11_pb, "LaunchServices", r11_pl)) {
 +					const char *src = r11_pl > 68 ? (r11_pb + r11_pl - 68) : r11_pb;
 +					strlcpy(r11_lsd_path, src, sizeof(r11_lsd_path));
++				}
++			}
++		} else if (r11_pn && r11_pn[0] == 'p' && strcmp(r11_pn, "profiled") == 0) {
++			extern uint32_t r11_prf_opens;
++			extern char r11_prf_path[80];
++			char r11_pb[192];
++			size_t r11_pl = 0;
++			r11_prf_opens++;
++			if (copyinstr(ndp->ni_dirp, r11_pb, sizeof(r11_pb), &r11_pl) == 0 && r11_pl > 4) {
++				if (!strnstr(r11_pb, "/dev/", r11_pl) && !strnstr(r11_pb, "/System/Library/Frameworks/", r11_pl)) {
++					const char *src = r11_pl > 76 ? (r11_pb + r11_pl - 76) : r11_pb;
++					strlcpy(r11_prf_path, src, sizeof(r11_prf_path));
 +				}
 +			}
 +		}

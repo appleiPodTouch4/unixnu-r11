@@ -739,7 +739,7 @@ index 2e2adb3..dc5b1ef 100644
 +	 */
 +	{
 +		extern int qcom_emmc_early_probe(void);
-+		int early = 1;
++		int early = 0;
 +
 +		(void)PE_parse_boot_argn("r11-publish-early", &early, sizeof(early));
 +		if (early) {

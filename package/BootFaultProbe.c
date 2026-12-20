@@ -60,17 +60,17 @@ void boot_progress_thread_pc(void *th_ptr, uint64_t *pc_out, uint64_t *lr_out) {
  *lr_out = (uint64_t)get_saved_state_lr(st);
 }
 
-void boot_progress_capture_bt(char *out, unsigned long capacity) {
+void boot_progress_capture_bt_ex(char *out, unsigned long capacity, unsigned skip, uint64_t *slide_out) {
  arm_saved_state_t *state = find_user_regs(current_thread());
  if (!state || !is_saved_state64(state) || !out || capacity < 24) return;
  uint64_t slide = current_task()->task_shared_region_slide;
- r11_sb_main_slide = slide;
+ if (slide_out) *slide_out = slide;
  uint64_t lr = (uint64_t)get_saved_state_lr(state);
  uint64_t frame = (uint64_t)get_saved_state_fp(state);
- uint64_t addrs[16];
+ uint64_t addrs[20];
  unsigned cnt = 0;
  addrs[cnt++] = (lr > slide + 0x180000000ULL) ? (lr - slide) : lr;
- for (unsigned d = 0; d < 15 && frame && !(frame & 15) && cnt < 16; ++d) {
+ for (unsigned d = 0; d < 19 && frame && !(frame & 15) && cnt < 20; ++d) {
   uint64_t pair[2];
   if (copyin(frame, pair, sizeof(pair))) break;
   uint64_t ret = pair[1];
@@ -78,11 +78,15 @@ void boot_progress_capture_bt(char *out, unsigned long capacity) {
   if (pair[0] <= frame || pair[0] - frame > 1048576) break;
   frame = pair[0];
  }
- unsigned start = (cnt > 6) ? 5 : 0;
+ unsigned start = (cnt > skip + 2) ? skip : (cnt > 6 ? cnt - 6 : 0);
  unsigned long n = 0;
  for (unsigned i = start; i < cnt && n + 12 < capacity; ++i) {
   n += snprintf(out + n, capacity - n, "%s%llx", (i == start) ? "" : " ", (unsigned long long)addrs[i]);
  }
+}
+
+void boot_progress_capture_bt(char *out, unsigned long capacity) {
+ boot_progress_capture_bt_ex(out, capacity, 5, &r11_sb_main_slide);
 }
 
 void boot_progress_exit_fault(int pid,unsigned signal,char *out,unsigned long capacity) {
