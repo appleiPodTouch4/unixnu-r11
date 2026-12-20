@@ -1307,7 +1307,7 @@ static void draw(unsigned now) {
                 is_in ? "SB-M" : "SB-U",
                 (unsigned long long)(&r11_sb_main_slide?r11_sb_main_slide:0ull), bt);
             } else if (ph == 1) {
-              snprintf(x1,sizeof(x1),"TCC p=%u sp=%u %u/%u s=%u in=%u d=%.14s/%.14s",
+              snprintf(x1,sizeof(x1),"BB p=%u sp=%u %u/%u s=%u in=%u d=%.14s/%.14s",
                 &r11_prf_pid?r11_prf_pid:0u, &r11_prf_spawns?r11_prf_spawns:0u,
                 &r11_prf_tx?r11_prf_tx:0u, &r11_prf_rx?r11_prf_rx:0u,
                 &r11_prf_sync_tx?r11_prf_sync_tx:0u, &r11_prf_in?r11_prf_in:0u,
@@ -1319,15 +1319,18 @@ static void draw(unsigned now) {
                 : ((&r11_prf_ulock_bt && r11_prf_ulock_bt[0]) ? r11_prf_ulock_bt :
                    ((&r11_prf_bt && r11_prf_bt[0]) ? r11_prf_bt : "-"));
               snprintf(x2,sizeof(x2),"%s sl=%llx %.66s",
-                pin ? "TCC-M" : "TCC-U",
+                pin ? "BB-M" : "BB-U",
                 (unsigned long long)(&r11_prf_slide?r11_prf_slide:0ull), pbt);
             } else {
-              snprintf(x1,sizeof(x1),"TCC op=%u u=%u ex=%u(%x) %.20s|%.20s",
-                &r11_prf_opens?r11_prf_opens:0u, &r11_prf_ulock_n?r11_prf_ulock_n:0u,
-                r11_tcc_ex, r11_tcc_st,
+              extern volatile uint32_t native_legacy_vsync_events[6] __attribute__((weak_import));
+              snprintf(x1,sizeof(x1),"BB vs=%u/%u/%u u=%u %.20s|%.20s",
+                &native_legacy_vsync_events?native_legacy_vsync_events[0]:0u,
+                &native_legacy_vsync_events?native_legacy_vsync_events[1]:0u,
+                &native_legacy_vsync_events?native_legacy_vsync_events[2]:0u,
+                &r11_prf_ulock_n?r11_prf_ulock_n:0u,
                 (&r11_prf_svc && r11_prf_svc[0][0])?r11_prf_svc[0]:"-",
-                (&r11_prf_svc && r11_prf_svc[1][0])?r11_prf_svc[1]:"-");
-              snprintf(x2,sizeof(x2),"TCC-OP %.76s",
+                (&r11_sb_svc && r11_sb_svc[0][0])?r11_sb_svc[0]:"-");
+              snprintf(x2,sizeof(x2),"BB-OP %.76s",
                 (&r11_prf_path && r11_prf_path[0])?r11_prf_path:"-");
             }
           } else {

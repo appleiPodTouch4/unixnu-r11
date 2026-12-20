@@ -602,6 +602,10 @@ kernel_args = [
 "research-enabled" = 0
 "engineering-use-only-unit" = 0
 "factory-prerelease-global-trust" = 0
+"certificate-production-status" = 0
+"effective-production-status-ap" = 0
+"certificate-security-mode" = 1
+"effective-security-mode-sep" = 1
 
 [adt.chosen.string]
 "crypto-hash-method" = "sha2-384"
@@ -618,9 +622,9 @@ kernel_args = [
 "research-enabled" = 0
 "engineering-use-only-unit" = 0
 "factory-prerelease-global-trust" = 0
-"certificate-production-status" = 1
+"certificate-production-status" = 0
 "certificate-security-mode" = 1
-"effective-production-status-ap" = 1
+"effective-production-status-ap" = 0
 "effective-security-mode-ap" = 1
 
 [adt.manifest_properties.bytes]
