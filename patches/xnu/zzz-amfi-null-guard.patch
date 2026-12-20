@@ -586,7 +586,7 @@
 +					os_atomic_inc(&r11_nd_rx, relaxed);
 +				} else if (r11_rpn && r11_rpn[0] == 'l' && strcmp(r11_rpn, "lsd") == 0) {
 +					os_atomic_inc(&r11_lsd_rx, relaxed);
-+				} else if (r11_rpn && r11_rpn[0] == 'p' && strcmp(r11_rpn, "profiled") == 0) {
++				} else if (r11_rpn && r11_rpn[0] == 't' && strcmp(r11_rpn, "tccd") == 0) {
 +					os_atomic_inc(&r11_prf_rx, relaxed);
 +					if ((uintptr_t)self == r11_prf_sync_th) {
 +						r11_prf_in = 0;
@@ -633,7 +633,7 @@
 +				if (boot_progress_capture_bt) {
 +					boot_progress_capture_bt(r11_lsd_bt, sizeof(r11_lsd_bt));
 +				}
-+			} else if (!is_sb && !is_bb && r11_pn[0] == 'p' && strcmp(r11_pn, "profiled") == 0) {
++			} else if (!is_sb && !is_bb && r11_pn[0] == 't' && strcmp(r11_pn, "tccd") == 0) {
 +				int ppid = proc_pid(r11_p);
 +				if (ppid > 0 && (uint32_t)ppid != r11_prf_pid) {
 +					r11_prf_pid = (uint32_t)ppid;
@@ -712,7 +712,7 @@
 +			strlcpy(r11_sb_dst_proc, r11_dn, sizeof(r11_sb_dst_proc));
 +		}
 +		if (r11_is_prf) {
-+			if (r11_dn && r11_dn[0] && strcmp(r11_dn, "profiled") != 0) {
++			if (r11_dn && r11_dn[0] && strcmp(r11_dn, "tccd") != 0) {
 +				strlcpy(r11_prf_last_dst, r11_dn, sizeof(r11_prf_last_dst));
 +			}
 +			if (option64 & (MACH_RCV_MSG | MACH64_RCV_SYNC_WAIT)) {
@@ -923,7 +923,7 @@
 +		} else {
 +			struct proc *r11_up = current_proc();
 +			const char *r11_un = r11_up ? proc_name_address(r11_up) : NULL;
-+			if (r11_un && r11_un[0] == 'p' && strcmp(r11_un, "profiled") == 0) {
++			if (r11_un && r11_un[0] == 't' && strcmp(r11_un, "tccd") == 0) {
 +				r11_prf_ulock_n++;
 +				if (boot_progress_capture_bt_ex) {
 +					boot_progress_capture_bt_ex(r11_prf_ulock_bt, sizeof(r11_prf_ulock_bt), 0, &r11_prf_slide);
@@ -969,7 +969,7 @@
 +					strlcpy(r11_lsd_path, src, sizeof(r11_lsd_path));
 +				}
 +			}
-+		} else if (r11_pn && r11_pn[0] == 'p' && strcmp(r11_pn, "profiled") == 0) {
++		} else if (r11_pn && r11_pn[0] == 't' && strcmp(r11_pn, "tccd") == 0) {
 +			extern uint32_t r11_prf_opens;
 +			extern char r11_prf_path[80];
 +			char r11_pb[192];

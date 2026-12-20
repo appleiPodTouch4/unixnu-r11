@@ -1245,6 +1245,7 @@ static void draw(unsigned now) {
         extern char r11_prf_ulock_bt[112] __attribute__((weak_import));
         extern char r11_prf_path[80] __attribute__((weak_import));
         extern char r11_prf_svc[2][32] __attribute__((weak_import));
+        extern volatile uint32_t r11_tcc_ex, r11_tcc_st;
         if(r11_sb_crash[0] || r11_sb_reason[0] || (&r11_bb_bs_tx && r11_bb_bs_tx) || (&r11_sb_bs_tx && r11_sb_bs_tx) || r11_mfb_calls || r11_surf_calls) {
           const char *btp = strnstr(r11_sb_crash, "+", sizeof(r11_sb_crash));
           if(r11_sb_crash[0] || r11_sb_reason[0]) {
@@ -1281,7 +1282,7 @@ static void draw(unsigned now) {
                 is_in ? "SB-M" : "SB-U",
                 (unsigned long long)(&r11_sb_main_slide?r11_sb_main_slide:0ull), bt);
             } else if (ph == 1) {
-              snprintf(x1,sizeof(x1),"PRF p=%u sp=%u %u/%u s=%u in=%u d=%.14s/%.14s",
+              snprintf(x1,sizeof(x1),"TCC p=%u sp=%u %u/%u s=%u in=%u d=%.14s/%.14s",
                 &r11_prf_pid?r11_prf_pid:0u, &r11_prf_spawns?r11_prf_spawns:0u,
                 &r11_prf_tx?r11_prf_tx:0u, &r11_prf_rx?r11_prf_rx:0u,
                 &r11_prf_sync_tx?r11_prf_sync_tx:0u, &r11_prf_in?r11_prf_in:0u,
@@ -1293,14 +1294,15 @@ static void draw(unsigned now) {
                 : ((&r11_prf_ulock_bt && r11_prf_ulock_bt[0]) ? r11_prf_ulock_bt :
                    ((&r11_prf_bt && r11_prf_bt[0]) ? r11_prf_bt : "-"));
               snprintf(x2,sizeof(x2),"%s sl=%llx %.66s",
-                pin ? "PRF-M" : "PRF-U",
+                pin ? "TCC-M" : "TCC-U",
                 (unsigned long long)(&r11_prf_slide?r11_prf_slide:0ull), pbt);
             } else {
-              snprintf(x1,sizeof(x1),"PRF op=%u u=%u %.28s|%.28s",
+              snprintf(x1,sizeof(x1),"TCC op=%u u=%u ex=%u(%x) %.20s|%.20s",
                 &r11_prf_opens?r11_prf_opens:0u, &r11_prf_ulock_n?r11_prf_ulock_n:0u,
+                r11_tcc_ex, r11_tcc_st,
                 (&r11_prf_svc && r11_prf_svc[0][0])?r11_prf_svc[0]:"-",
                 (&r11_prf_svc && r11_prf_svc[1][0])?r11_prf_svc[1]:"-");
-              snprintf(x2,sizeof(x2),"PRF-OP %.76s",
+              snprintf(x2,sizeof(x2),"TCC-OP %.76s",
                 (&r11_prf_path && r11_prf_path[0])?r11_prf_path:"-");
             }
           } else {
@@ -1593,6 +1595,7 @@ volatile uint32_t r11_ui_bb_ex, r11_ui_bb_st, r11_ui_bb_ns, r11_ui_bb_exec;
 volatile uint32_t r11_ui_sb_ex, r11_ui_sb_st, r11_ui_sb_ns;
 volatile uint64_t r11_ui_sb_code;
 volatile uint32_t r11_ui_ca_ex, r11_ui_ca_st;
+volatile uint32_t r11_tcc_ex, r11_tcc_st;
 char r11_sb_crash[320];
 char r11_sb_reason[200];
 char r11_bb_crash[320];
@@ -1632,6 +1635,9 @@ void boot_progress_exit(int pid,const char *name,int status,unsigned ns,uint64_t
       unsigned sig=(unsigned)status&127;
       if(sig && pid==proc_selfpid() && boot_progress_capture_bt && !r11_lsd_crash[0])
         boot_progress_capture_bt(r11_lsd_crash,sizeof(r11_lsd_crash));
+    }
+    else if(!strcmp(name,"tccd")) {
+      r11_tcc_ex++; r11_tcc_st=(uint32_t)status;
     }
   }
   census_note(name,1);
