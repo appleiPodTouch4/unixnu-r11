@@ -97,7 +97,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         return head != nullptr;
     }
     void armVsync() {
-        if (!vsyncTimer || vsyncArmed || !vsyncWanted()) return;
+        if (!vsyncTimer || vsyncArmed) return;
         vsyncArmed = true;
         vsyncNext = mach_absolute_time() + vsyncInterval;
         vsyncTimer->wakeAtTime(vsyncNext);
@@ -109,13 +109,13 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     void vsyncTick() {
         vsyncArmed = false;
         if (!vsyncTimer) return;
-        if (!vsyncWanted()) {
-            native_legacy_vsync_observed(2, vsyncHz);
-            return;
-        }
         const uint64_t now = mach_absolute_time();
-        native_legacy_vsync_notify(this, now, mach_continuous_time(), vsyncInterval);
-        native_legacy_vsync_observed(1, vsyncHz);
+        if (vsyncWanted()) {
+            native_legacy_vsync_notify(this, now, mach_continuous_time(), vsyncInterval);
+            native_legacy_vsync_observed(1, vsyncHz);
+        } else {
+            native_legacy_vsync_observed(2, vsyncHz);
+        }
         vsyncNext += vsyncInterval;
         if (vsyncNext <= now) {
             vsyncNext = now + vsyncInterval;

@@ -1323,10 +1323,11 @@ static void draw(unsigned now) {
                 (unsigned long long)(&r11_prf_slide?r11_prf_slide:0ull), pbt);
             } else {
               extern volatile uint32_t native_legacy_vsync_events[6] __attribute__((weak_import));
-              snprintf(x1,sizeof(x1),"BB vs=%u/%u/%u u=%u %.20s|%.20s",
+              snprintf(x1,sizeof(x1),"BB vs=%u/%u/%u/%u u=%u %.18s|%.18s",
                 &native_legacy_vsync_events?native_legacy_vsync_events[0]:0u,
                 &native_legacy_vsync_events?native_legacy_vsync_events[1]:0u,
                 &native_legacy_vsync_events?native_legacy_vsync_events[2]:0u,
+                &native_legacy_vsync_events?native_legacy_vsync_events[4]:0u,
                 &r11_prf_ulock_n?r11_prf_ulock_n:0u,
                 (&r11_prf_svc && r11_prf_svc[0][0])?r11_prf_svc[0]:"-",
                 (&r11_sb_svc && r11_sb_svc[0][0])?r11_sb_svc[0]:"-");
