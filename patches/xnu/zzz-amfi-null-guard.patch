@@ -208,7 +208,7 @@
  
 --- a/iokit/Kernel/IOUserClient.cpp
 +++ b/iokit/Kernel/IOUserClient.cpp
-@@ -581,33 +581,53 @@
+@@ -581,33 +581,73 @@
  	if (!obj) {
  		return;
  	}
@@ -241,9 +241,25 @@
 +extern "C" {
 +uint32_t r11_mfb_calls, r11_mfb_errs, r11_mfb_sel[16];
 +int32_t r11_mfb_rc[16];
++uint32_t r11_mfb_enter, r11_mfb_any, r11_mfb_s4, r11_mfb_s5, r11_mfb_s72;
++uint32_t r11_mfb_last_sel;
++int32_t r11_mfb_last_rc;
++uint32_t r11_icm_all, r11_icm_s4, r11_icm_s5, r11_mfb_close_n;
++uint32_t r11_icm_2c2_n, r11_icm_2c2_sel;
++char r11_icm_2c2_cls[24];
 +uint32_t r11_surf_calls, r11_surf_errs;
 +uint32_t r11_bb_open_n;
-+char r11_bb_open_log[96];
++char r11_bb_open_log[128];
++uint32_t r11_lk_null, r11_lk_act, r11_lk_kot, r11_lk_port;
++uint32_t r11_icm_bad_n, r11_icm_bad_s4, r11_icm_bad_s5, r11_icm_bad_sel, r11_icm_bad_pid;
++uint64_t r11_icm_bad_conn, r11_icm_bad_vt;
++char r11_icm_bad_cls[24];
++uint32_t r11_icm_flt_n;
++uint64_t r11_mfb_uc, r11_mfb_uc_vt0;
++uint64_t r11_bad_q0, r11_bad_q1, r11_bad_q2, r11_bad_q3;
++uint32_t r11_bad_eq, r11_clob_where, r11_clob_sel;
++uint32_t r11_rel_n, r11_rel_rc, r11_freed;
++uint64_t r11_rel_lr;
 +}
 +
  void
@@ -256,6 +272,10 @@
  		return;
  	}
 +	uintptr_t r11_vt = *(const uintptr_t *)obj;
++	if (r11_mfb_uc && (uint64_t)(uintptr_t)obj == r11_mfb_uc && r11_vt != r11_mfb_uc_vt0 && !r11_clob_where) {
++		r11_clob_where = 3;
++		r11_clob_sel = r11_mfb_last_sel;
++	}
 +	if (r11_vt < 0xfffffff004000000ULL || r11_vt >= 0xfffffff010000000ULL) {
 +		return;
 +	}
@@ -348,7 +368,7 @@
 +				const OSMetaClass *mc = service->getMetaClass();
 +				const char *cn = mc ? mc->getClassName() : "?";
 +				uint32_t n = (uint32_t)OSIncrementAtomic((SInt32 *)&r11_bb_open_n);
-+				if (n < 6) {
++				if (n < 8) {
 +					size_t pos = strlen(r11_bb_open_log);
 +					if (pos + 16 < sizeof(r11_bb_open_log)) {
 +						snprintf(r11_bb_open_log + pos, sizeof(r11_bb_open_log) - pos, "%.7s:%x ", cn, (unsigned)res);
@@ -358,27 +378,110 @@
 +		}
  
  		if (propertiesDict) {
-@@ -5031,8 +5108,32 @@
-+	bool r11_is_mfb = false, r11_is_surf = false;
+@@ -4571,5 +4584,12 @@
+ 	CHECK( IOUserClient, connection, client );
+ 
+ 	IOStatisticsClientCall();
++	{
++		const OSMetaClass *mc = client->getMetaClass();
++		const char *cn = mc ? mc->getClassName() : NULL;
++		if (cn && strcmp(cn, "IOMobileFramebufferUserClient") == 0) {
++			OSIncrementAtomic((SInt32 *)&r11_mfb_close_n);
++		}
++	}
+ 
+ 	if (client->sharedInstance || OSCompareAndSwap8(0, 1, &client->closed)) {
+@@ -4954,6 +4976,36 @@
+ 	mach_vm_size_t *ool_output_size
+ )
+ {
++	OSIncrementAtomic((SInt32 *)&r11_icm_all);
++	if (selector == 4) OSIncrementAtomic((SInt32 *)&r11_icm_s4);
++	else if (selector == 5) OSIncrementAtomic((SInt32 *)&r11_icm_s5);
++	IOUserClient *r11_uc = OSDynamicCast(IOUserClient, connection);
++	if (!r11_uc) {
++		OSIncrementAtomic((SInt32 *)&r11_icm_bad_n);
++		if (selector == 4) OSIncrementAtomic((SInt32 *)&r11_icm_bad_s4);
++		else if (selector == 5) OSIncrementAtomic((SInt32 *)&r11_icm_bad_s5);
++		if (r11_icm_bad_sel != 5 || selector == 5) {
++			r11_icm_bad_sel = selector;
++			r11_icm_bad_pid = (uint32_t)proc_selfpid();
++			r11_icm_bad_conn = (uint64_t)(uintptr_t)connection;
++			r11_bad_eq = (r11_mfb_uc && (uint64_t)(uintptr_t)connection == r11_mfb_uc) ? 1 : 0;
++			uintptr_t r11_vt_b = (connection && (uintptr_t)connection >= 0xffff000000000000ULL) ? *(const uintptr_t *)connection : 0;
++			r11_icm_bad_vt = (uint64_t)r11_vt_b;
++			if (connection && (uintptr_t)connection >= 0xffff000000000000ULL) {
++				const uint64_t *r11_qp = (const uint64_t *)connection;
++				r11_bad_q0 = r11_qp[0];
++				r11_bad_q1 = r11_qp[1];
++				r11_bad_q2 = r11_qp[2];
++				r11_bad_q3 = r11_qp[3];
++			}
++			if (r11_vt_b >= 0xfffffff004000000ULL && r11_vt_b < 0xfffffff010000000ULL) {
++				const OSMetaClass *r11_bmc = ((const OSMetaClassBase *)connection)->getMetaClass();
++				const char *r11_bcn = r11_bmc ? r11_bmc->getClassName() : NULL;
++				if (r11_bcn) strlcpy(r11_icm_bad_cls, r11_bcn, sizeof(r11_icm_bad_cls));
++			}
++		}
++		return kIOReturnBadArgument;
++	}
+ 	CHECK( IOUserClient, connection, client );
+ 
+ 	IOExternalMethodArguments args;
+@@ -5031,8 +5108,72 @@
++	bool r11_is_mfb = false, r11_is_surf = false, r11_is_disp = false;
 +	{
 +		const OSMetaClass *mc = client->getMetaClass();
 +		const char *cn = mc ? mc->getClassName() : NULL;
 +		if (cn) {
 +			r11_is_mfb = (strcmp(cn, "IOMobileFramebufferUserClient") == 0);
 +			r11_is_surf = (strcmp(cn, "IOSurfaceRootUserClient") == 0);
++			r11_is_disp = (strncmp(cn, "IOMobile", 8) == 0 || strncmp(cn, "NativeLegacy", 12) == 0 || strncmp(cn, "Display", 7) == 0);
 +		}
++	}
++	if (r11_is_mfb) {
++		if (!r11_mfb_uc) {
++			char r11_pn[17] = {};
++			proc_name(proc_selfpid(), r11_pn, sizeof(r11_pn));
++			if (strncmp(r11_pn, "backboard", 9) == 0) {
++				r11_mfb_uc = (uint64_t)(uintptr_t)client;
++				r11_mfb_uc_vt0 = (uint64_t)(*(const uintptr_t *)client);
++			}
++		}
++		OSIncrementAtomic((SInt32 *)&r11_mfb_enter);
++	}
++	if (r11_mfb_uc && !r11_clob_where && *(const uint64_t *)(uintptr_t)r11_mfb_uc != r11_mfb_uc_vt0) {
++		r11_clob_where = 1;
++		r11_clob_sel = selector;
++	}
++	if (r11_is_disp && !r11_is_mfb) {
++		OSIncrementAtomic((SInt32 *)&r11_mfb_any);
 +	}
  	if (filterPolicy && gIOUCFilterCallbacks->io_filter_applier) {
  		ret = gIOUCFilterCallbacks->io_filter_applier(client, filterPolicy, io_filter_type_external_method, selector);
++		if (ret != kIOReturnSuccess) OSIncrementAtomic((SInt32 *)&r11_icm_flt_n);
  	}
  	if (kIOReturnSuccess == ret) {
++		if (r11_is_mfb && selector == 74) {
++			ret = kIOReturnUnsupported;
++		} else {
  		ret = client->callExternalMethod( selector, &args );
++		}
  	}
++	if (r11_mfb_uc && !r11_clob_where && *(const uint64_t *)(uintptr_t)r11_mfb_uc != r11_mfb_uc_vt0) {
++		r11_clob_where = 2;
++		r11_clob_sel = selector;
++	}
 +	if (r11_is_mfb) {
 +		uint32_t c = (uint32_t)OSIncrementAtomic((SInt32 *)&r11_mfb_calls);
 +		if (ret != kIOReturnSuccess) {
 +			OSIncrementAtomic((SInt32 *)&r11_mfb_errs);
 +		}
++		r11_mfb_last_sel = selector;
++		r11_mfb_last_rc = (int32_t)ret;
++		if (selector == 4) OSIncrementAtomic((SInt32 *)&r11_mfb_s4);
++		else if (selector == 5) OSIncrementAtomic((SInt32 *)&r11_mfb_s5);
++		else if (selector == 72) OSIncrementAtomic((SInt32 *)&r11_mfb_s72);
 +		if (c < 16) {
 +			r11_mfb_sel[c] = selector;
 +			r11_mfb_rc[c] = (int32_t)ret;
@@ -388,6 +491,13 @@
 +		if (ret != kIOReturnSuccess) {
 +			OSIncrementAtomic((SInt32 *)&r11_surf_errs);
 +		}
++	}
++	if (ret == (IOReturn)0xe00002c2) {
++		const OSMetaClass *mc = client->getMetaClass();
++		const char *cn = mc ? mc->getClassName() : NULL;
++		OSIncrementAtomic((SInt32 *)&r11_icm_2c2_n);
++		r11_icm_2c2_sel = selector;
++		if (cn) strlcpy(r11_icm_2c2_cls, cn, sizeof(r11_icm_2c2_cls));
 +	}
  
  	*scalar_outputCnt = args.scalarOutputCount;
@@ -1038,3 +1148,52 @@
  	thread_t thread = current_thread();
  	uint32_t take_slowpath = 0;
  	uint32_t data;
+--- a/osfmk/device/iokit_rpc.c
++++ b/osfmk/device/iokit_rpc.c
+@@ -109,9 +109,15 @@
+ 	 * so we do not need to actually hold the port lock.
+ 	 */
+ 	obj = ipc_kobject_get_locked(port, type);
+ 	if (obj) {
+ 		iokit_add_reference( obj, type );
++	} else if (type == IKOT_IOKIT_CONNECT) {
++		extern uint32_t r11_lk_null, r11_lk_act, r11_lk_kot, r11_lk_port;
++		r11_lk_null++;
++		r11_lk_act = (uint32_t)ip_active(port);
++		r11_lk_kot = (uint32_t)ip_kotype(port);
++		r11_lk_port = (uint32_t)((uintptr_t)port & 0xffffffffU);
+ 	}
+ 	iokit_unlock_port(port);
+ 
+ 	return obj;
+--- a/libkern/c++/OSObject.cpp
++++ b/libkern/c++/OSObject.cpp
+@@ -155,6 +155,11 @@
+ 		panic("OSObject::refcount: Attempting to retain a freed object");
+ 	}
+ }
++
++extern "C" {
++extern uint64_t r11_mfb_uc, r11_rel_lr;
++extern uint32_t r11_rel_n, r11_rel_rc, r11_freed;
++}
+ 
+ void
+ OSObject::taggedRelease(const void *tag) const
+@@ -224,6 +229,16 @@
+ 		panic("A kext releasing a(n) %s has corrupted the registry.",
+ 		    getClassName(this));
+ 	}
++	if (r11_mfb_uc && (uint64_t)(uintptr_t)this == r11_mfb_uc) {
++		r11_rel_n++;
++		r11_rel_rc = origCount;
++		if (newCount == 0xffff) {
++			r11_freed = 1;
++			r11_rel_lr = (uint64_t)(uintptr_t)__builtin_return_address(0);
++		} else if (!r11_freed) {
++			r11_rel_lr = (uint64_t)(uintptr_t)__builtin_return_address(0);
++		}
++	}
+ 
+ 	// Check for a 'free' condition and that if we are first through
+ 	if (newCount == 0xffff) {

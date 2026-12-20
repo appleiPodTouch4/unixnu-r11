@@ -481,6 +481,7 @@ extern volatile uint32_t native_legacy_frame_colors[8][4] __attribute__((weak_im
 extern volatile uint64_t native_legacy_frame_color_counts[8][4] __attribute__((weak_import));
 extern volatile uint64_t native_legacy_frame_color_other[8] __attribute__((weak_import));
 extern volatile uint32_t native_legacy_transfer_calls __attribute__((weak_import));
+extern volatile int native_legacy_transfer_status __attribute__((weak_import));
 extern volatile uint32_t native_legacy_retirement_calls __attribute__((weak_import));
 extern volatile uint32_t native_legacy_guard_slot __attribute__((weak_import));
 extern volatile uint32_t native_legacy_prepare_calls __attribute__((weak_import));
@@ -1226,6 +1227,17 @@ static void draw(unsigned now) {
       } else {
         extern uint32_t r11_mfb_calls, r11_mfb_errs, r11_mfb_sel[16], r11_surf_calls, r11_surf_errs;
         extern int32_t r11_mfb_rc[16];
+        extern uint32_t r11_mfb_enter, r11_mfb_any, r11_mfb_s4, r11_mfb_s5, r11_mfb_s72, r11_mfb_last_sel;
+        extern int32_t r11_mfb_last_rc;
+        extern uint32_t r11_icm_all, r11_icm_s4, r11_icm_s5, r11_mfb_close_n, r11_icm_2c2_n, r11_icm_2c2_sel;
+        extern char r11_icm_2c2_cls[24];
+        extern uint32_t r11_lk_null, r11_lk_act, r11_lk_kot, r11_lk_port;
+        extern uint32_t r11_icm_bad_n, r11_icm_bad_s4, r11_icm_bad_s5, r11_icm_bad_sel, r11_icm_bad_pid, r11_icm_flt_n;
+        extern uint64_t r11_icm_bad_conn, r11_icm_bad_vt;
+        extern char r11_icm_bad_cls[24];
+        extern uint64_t r11_mfb_uc, r11_mfb_uc_vt0, r11_bad_q0, r11_bad_q1, r11_bad_q2, r11_bad_q3, r11_rel_lr;
+        extern uint32_t r11_bad_eq, r11_clob_where, r11_clob_sel, r11_rel_n, r11_rel_rc, r11_freed;
+        extern char native_legacy_client_log[96] __attribute__((weak_import));
         extern uint32_t r11_bb_bs_tx __attribute__((weak_import));
         extern uint32_t r11_sb_bs_tx __attribute__((weak_import));
         extern uint32_t r11_bb_bs_rerr __attribute__((weak_import));
@@ -1296,7 +1308,7 @@ static void draw(unsigned now) {
           } else if (&r11_sb_main_tx && r11_sb_main_tx >= 400) {
             static uint32_t r11_sb_flip = 0;
             extern char r11_sb_dst_proc[24] __attribute__((weak_import));
-            extern char r11_bb_open_log[96] __attribute__((weak_import));
+            extern char r11_bb_open_log[128] __attribute__((weak_import));
             extern uint32_t r11_bb_open_n __attribute__((weak_import));
             extern volatile uint32_t r11_ms_ex, r11_ms_st;
             extern char r11_ms_crash[320];
@@ -1335,24 +1347,16 @@ static void draw(unsigned now) {
                 pin ? "BB-M" : "BB-U", pbt,
                 (&r11_prf_path && r11_prf_path[0])?r11_prf_path:"-");
             } else if (ph == 2) {
-              snprintf(x1,sizeof(x1),"MFB c=%u e=%u sf=%u/%u bs=%u/%u ca=%u/%u l=%u",
-                r11_mfb_calls, r11_mfb_errs, r11_surf_calls, r11_surf_errs,
-                &r11_bb_bs_tx?r11_bb_bs_tx:0u, &r11_sb_bs_tx?r11_sb_bs_tx:0u,
-                &r11_sb_ca_n?r11_sb_ca_n:0u, &r11_bb_ca_rx?r11_bb_ca_rx:0u,
-                &r11_sb_ca_last?r11_sb_ca_last:0u);
-              snprintf(x2,sizeof(x2),"MS %u:%x %u:%x %u:%x %u:%x %u:%x %u:%x %u:%x %u:%x %u:%x %u:%x %u:%x %u:%x",
-                r11_mfb_sel[0], (unsigned)r11_mfb_rc[0]&0xfffu,
-                r11_mfb_sel[1], (unsigned)r11_mfb_rc[1]&0xfffu,
-                r11_mfb_sel[2], (unsigned)r11_mfb_rc[2]&0xfffu,
-                r11_mfb_sel[3], (unsigned)r11_mfb_rc[3]&0xfffu,
-                r11_mfb_sel[4], (unsigned)r11_mfb_rc[4]&0xfffu,
-                r11_mfb_sel[5], (unsigned)r11_mfb_rc[5]&0xfffu,
-                r11_mfb_sel[6], (unsigned)r11_mfb_rc[6]&0xfffu,
-                r11_mfb_sel[7], (unsigned)r11_mfb_rc[7]&0xfffu,
-                r11_mfb_sel[8], (unsigned)r11_mfb_rc[8]&0xfffu,
-                r11_mfb_sel[9], (unsigned)r11_mfb_rc[9]&0xfffu,
-                r11_mfb_sel[10], (unsigned)r11_mfb_rc[10]&0xfffu,
-                r11_mfb_sel[11], (unsigned)r11_mfb_rc[11]&0xfffu);
+              snprintf(x1,sizeof(x1),"MFB e=%u c=%u/%u s4=%u s5=%u v=%u ls=%u:%x cl=%u:%u",
+                r11_mfb_enter, r11_mfb_calls, r11_mfb_errs,
+                r11_mfb_s4, r11_mfb_s5, r11_mfb_s72,
+                r11_mfb_last_sel, (unsigned)r11_mfb_last_rc&0xfffu,
+                r11_clob_where, r11_clob_sel);
+              snprintf(x2,sizeof(x2),"BAD=%u(%u/%u) vt=%llx q0=%llx SF=%u/%u",
+                r11_icm_bad_n, r11_icm_bad_s4, r11_icm_bad_s5,
+                (unsigned long long)r11_mfb_uc_vt0,
+                (unsigned long long)r11_bad_q0,
+                r11_surf_calls, r11_surf_errs);
             } else {
               snprintf(x1,sizeof(x1),"CA 231=%u/%u 331=%u/%u(%x) o=%u %.44s",
                 &r11_sb_cas_tx?r11_sb_cas_tx:0u, &r11_bb_cas_rx?r11_bb_cas_rx:0u,
@@ -2120,12 +2124,42 @@ static void crash_banner(unsigned now) {
   // The display path's counters (the GPU hand-off hides the CPU copy row): swaps the driver validated and how many it took, and the GPU
   // client's offers, completions, failures, abandoned frames, CPU fallbacks and the last fallback status.
   if(&native_legacy_swap_validation_calls && native_legacy_swap_validation_calls) {
-    snprintf(rows[n++],120,"SWAP  calls=%u accepted=%u rejected=%u | gpu offers=%llu done=%llu failed=%llu abandoned=%llu fallback=%u last=%x",
+    snprintf(rows[n++],120,"SWAP  c=%u ok=%u rej=%u r=%u %ux%u tf=%u/%x ret=%u",
       native_legacy_swap_validation_calls,&native_legacy_swap_accepted_count?native_legacy_swap_accepted_count:0,
       &native_legacy_swap_rejected_count?native_legacy_swap_rejected_count:0,
-      (unsigned long long)(&native_gop_gpu_offers?native_gop_gpu_offers:0),(unsigned long long)(&native_gop_gpu_completions?native_gop_gpu_completions:0),
-      (unsigned long long)(&native_gop_gpu_failures?native_gop_gpu_failures:0),(unsigned long long)(&native_gop_gpu_abandoned?native_gop_gpu_abandoned:0),
-      &native_legacy_gpu_fallbacks?native_legacy_gpu_fallbacks:0,&native_legacy_gpu_last_status?native_legacy_gpu_last_status:0);
+      &native_legacy_rej_reason?native_legacy_rej_reason:0,
+      &native_legacy_rej_size?native_legacy_rej_size[0]:0,&native_legacy_rej_size?native_legacy_rej_size[1]:0,
+      &native_legacy_transfer_calls?native_legacy_transfer_calls:0,
+      &native_legacy_transfer_status?(unsigned)native_legacy_transfer_status&0xfffu:0u,
+      &native_legacy_retirement_calls?native_legacy_retirement_calls:0);
+    if(&native_legacy_swap_rejected_count && native_legacy_swap_rejected_count) {
+      uint32_t fmt=&native_legacy_rej_surface?(uint32_t)native_legacy_rej_surface[2]:0u;
+      unsigned f0=(fmt>>24)&255,f1=(fmt>>16)&255,f2=(fmt>>8)&255,f3=fmt&255;
+      snprintf(rows[n++],120,"REJ   s=%llx/%llx cls=%.14s %llux%llu",
+        (unsigned long long)(&native_legacy_rej_surfaces?native_legacy_rej_surfaces[0]:0),
+        (unsigned long long)(&native_legacy_rej_surfaces?native_legacy_rej_surfaces[1]:0),
+        (&native_legacy_rej_class && native_legacy_rej_class[0])?native_legacy_rej_class:"-",
+        (unsigned long long)(&native_legacy_rej_surface?native_legacy_rej_surface[0]:0),
+        (unsigned long long)(&native_legacy_rej_surface?native_legacy_rej_surface[1]:0));
+      snprintf(rows[n++],120,"SF    fmt=%x(%c%c%c%c) p=%llu st=%llu al=%llu m=%llu",
+        fmt,(f0>=32&&f0<127)?f0:'?',(f1>=32&&f1<127)?f1:'?',(f2>=32&&f2<127)?f2:'?',(f3>=32&&f3<127)?f3:'?',
+        (unsigned long long)(&native_legacy_rej_surface?native_legacy_rej_surface[3]:0),
+        (unsigned long long)(&native_legacy_rej_surface?native_legacy_rej_surface[4]:0),
+        (unsigned long long)(&native_legacy_rej_surface?native_legacy_rej_surface[5]:0),
+        (unsigned long long)(&native_legacy_rej_surface?native_legacy_rej_surface[6]:0));
+    }
+    if(&native_legacy_frame_count && native_legacy_frame_count) {
+      unsigned fi=native_legacy_frame_count-1;if(fi>=32)fi=31;
+      unsigned ci=native_legacy_frame_count-1;if(ci>=8)ci=7;
+      snprintf(rows[n++],120,"COL   n=%u nz=%llu %x:%llu %x:%llu o=%llu",
+        native_legacy_frame_count,
+        (unsigned long long)(&native_legacy_frame_stats?native_legacy_frame_stats[fi][0]:0),
+        &native_legacy_frame_colors?native_legacy_frame_colors[ci][0]:0u,
+        (unsigned long long)(&native_legacy_frame_color_counts?native_legacy_frame_color_counts[ci][0]:0),
+        &native_legacy_frame_colors?native_legacy_frame_colors[ci][1]:0u,
+        (unsigned long long)(&native_legacy_frame_color_counts?native_legacy_frame_color_counts[ci][1]:0),
+        (unsigned long long)(&native_legacy_frame_color_other?native_legacy_frame_color_other[ci]:0));
+    }
   }
   // GPU CPU-cache maintenance (all passes: submissions, completions, allocations) since the last paint and in total, per submission,
   // the longest single pass and how much memory user BOs hold write-combined.

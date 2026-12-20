@@ -43,6 +43,8 @@ bool native_legacy_prepare_scanout(void);
 void native_legacy_transfer_observed(IOReturn, const void *, uint64_t);
 void native_legacy_copy_timing_observed(uint64_t ticks, uint64_t bytes);
 void native_legacy_retirement_observed(IOService *);
+extern volatile uint64_t native_legacy_rej_surfaces[4];
+extern volatile uint32_t native_legacy_rej_size[2];
 
 // Audited iOS 16.5 (20F66) IOMobileFramebufferLegacy helpers (bound in original-bindings.S)
 void native_legacy_vsync_notify(void *display, uint64_t timestamp, uint64_t continuousTime, uint64_t interval);
@@ -282,7 +284,7 @@ public:
         getDisplayDimensions(&width, &height);
         PE_Video video = {};
         if (PE_current_console(&video) || video.v_baseAddr != bootMapping->getPhysicalAddress() ||
-            video.v_width != width || video.v_height != height || video.v_depth != 32 || video.v_rotate ||
+            video.v_width < width || video.v_height < height || video.v_depth != 32 || video.v_rotate ||
             !native_legacy_surface_bounds(width, height, video.v_rowBytes, bootMapping->getLength(), bootMapping->getLength())) {
             native_legacy_transfer_observed(kIOReturnNotReady, request, 0);
             return;
@@ -421,6 +423,19 @@ public:
                 accepted = true;
             }
         }
+        if (!accepted) {
+            native_legacy_rej_size[0] = 0;
+            native_legacy_rej_size[1] = 0;
+            if (request) {
+                OSObject *rs[4] = {};
+                memcpy(rs, bytes + kRequestSurfacesOffset, sizeof(rs));
+                for (unsigned i = 0; i < 4; ++i) native_legacy_rej_surfaces[i] = (uint64_t)(uintptr_t)rs[i];
+                uint32_t dw = 0, dh = 0;
+                getDisplayDimensions(&dw, &dh);
+                native_legacy_rej_size[0] = dw;
+                native_legacy_rej_size[1] = dh;
+            }
+        }
         if (accepted) addValidated(request); else removeValidated(request);
         native_legacy_swap_validation_observed(accepted, reason, request, surface);
         return accepted;
@@ -439,11 +454,8 @@ public:
         return kIOReturnSuccess;
     }
 
-    IOReturn supportedFrameInfo(uint32_t, uint32_t *count, char *key, uint32_t *mask) override {
-        if (!count || !key || !mask) return kIOReturnBadArgument;
-        *count = 0;
-        *mask = 0;
-        bzero(key, 64);
+    IOReturn supportedFrameInfo(uint32_t, uint32_t *, char *, uint32_t *) override {
+        // iOS 16.5 selector 74 期间会写坏 IOMobileFramebufferUserClient+0x00（见 diag251），此处直接返回不支持。
         return kIOReturnUnsupported;
     }
 
@@ -469,10 +481,18 @@ public:
         bool valid = mapping->getVirtualAddress() && mapping->getPhysicalAddress() == video.v_baseAddr &&
                      mapping->getLength() == video.v_rowBytes * video.v_height;
         if (valid) {
-            installBootDimensions((uint32_t)video.v_width, (uint32_t)video.v_height);
+            // 1080x1920 触发 backboardd 选用 1242x2208 缩放画布（与 evb10 实测一致）；
+            // 报告 1072x1904 让 WindowServer 与显示缓冲保持 1:1，无额外缩放。
+            uint32_t logicalW = (uint32_t)video.v_width;
+            uint32_t logicalH = (uint32_t)video.v_height;
+            if (logicalW == 1080u && logicalH == 1920u) {
+                logicalW = 1072u;
+                logicalH = 1904u;
+            }
+            installBootDimensions(logicalW, logicalH);
             uint32_t width = 0, height = 0;
             getDisplayDimensions(&width, &height);
-            valid = (width == video.v_width && height == video.v_height);
+            valid = (width == logicalW && height == logicalH);
             if (valid) {
                 OSSafeReleaseNULL(bootMapping);
                 bootMapping = mapping;

@@ -61,6 +61,7 @@ volatile int native_legacy_client_pid, native_legacy_client_status = -1;
 volatile uint64_t native_legacy_client_task, native_legacy_client_object;
 char native_legacy_client_class[64];
 char native_legacy_client_name[32];
+char native_legacy_client_log[96];
 volatile uint32_t native_legacy_prepare_calls, native_legacy_prepare_reason, native_legacy_prepare_attempts;
 volatile uint32_t native_legacy_frame_count;
 volatile uint32_t native_legacy_frame_kind[32];
@@ -257,6 +258,12 @@ void native_legacy_client_observed(IOReturn status, IOUserClient *client) {
         const OSMetaClass *meta = client->getMetaClass();
         const char *cls = meta ? meta->getClassName() : nullptr;
         if (cls) strlcpy(native_legacy_client_class, cls, sizeof(native_legacy_client_class));
+    }
+    size_t pos = strlen(native_legacy_client_log);
+    if (pos + 24 < sizeof(native_legacy_client_log)) {
+        snprintf(native_legacy_client_log + pos, sizeof(native_legacy_client_log) - pos,
+                 "%d:%.7s:%u:%x ", native_legacy_client_pid, native_legacy_client_name,
+                 native_legacy_client_type, (unsigned)status & 0xfffu);
     }
 }
 

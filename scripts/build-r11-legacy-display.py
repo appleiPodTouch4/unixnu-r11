@@ -238,7 +238,9 @@ public:
         '__ZN25IOMobileFramebufferLegacy10gMetaClassE': int(audit['legacy_gMetaClass'], 16),
         '__ZTV25IOMobileFramebufferLegacy': int(audit['legacy_vptr'], 16) - 16,
         # Audited iOS 16.5 (20F66) com.apple.iokit.IOSurface getters
-        '_native_legacy_surface_descriptor': 0xfffffff004a5083c,
+        # +0x38 是 IOMemoryDescriptor*（见 0xfffffff004a50560 与 IOSurface vtable 0xfffffff005deaca0）；
+        # 原 0xfffffff004a5083c 读的是 +0x30（仅外部地址范围路径使用，普通 IOSurface 为 NULL）。
+        '_native_legacy_surface_descriptor': 0xfffffff004a5071c,
         '_native_legacy_surface_width':      0xfffffff004a507ec,
         '_native_legacy_surface_height':     0xfffffff004a507f4,
         '_native_legacy_surface_stride':     0xfffffff004a50804,
