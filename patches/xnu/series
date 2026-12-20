@@ -252,3 +252,6 @@ zzz-amfi-null-guard.patch
 # Multi-block CMD18 fast PIO eMMC reads and live throughput telemetry.
 zzz-emmc-fast-pio.patch
 
+# Bounded persistent eMMC Data RW path (userdata + 8 GiB .. 8.5 GiB + 16 sectors).
+zzz-emmc-data-rw.patch
+

@@ -654,14 +654,39 @@ static void draw(unsigned now) {
     uint64_t rdb = &r11_emmc_rd_bytes ? r11_emmc_rd_bytes : 0ull;
     uint64_t rdt = &r11_emmc_rd_ticks ? r11_emmc_rd_ticks : 0ull;
     if (rdb > 0 && rdt > 0) {
+      static uint32_t r11_emmc_flip = 0;
+      extern volatile uint32_t r11_rw_ok __attribute__((weak_import));
+      extern volatile uint32_t r11_rw_err __attribute__((weak_import));
+      extern volatile uint32_t r11_rw_last_err __attribute__((weak_import));
+      extern volatile uint32_t r11_emmc_cache_off __attribute__((weak_import));
+      extern volatile uint32_t r11_persist_mode __attribute__((weak_import));
+      extern volatile uint64_t r11_emmc_wr_bytes __attribute__((weak_import));
+      extern volatile uint64_t r11_emmc_wr_ticks __attribute__((weak_import));
+      extern volatile uint32_t r11_emmc_c25_ok __attribute__((weak_import));
+      extern volatile uint32_t r11_emmc_c25_fb __attribute__((weak_import));
       uint64_t f = 0; __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f)); if (!f) f = 19200000ull;
-      uint64_t kbps = (rdb * f) / (rdt * 1024ull);
-      snprintf(b,sizeof(b),"emmc2 rd=%lluMiB spd=%llu.%lluMB/s c18=%u/%u gcc=%04x hc1=%02x/%02x",
-        (unsigned long long)(rdb >> 20), (unsigned long long)(kbps / 1024ull),
-        (unsigned long long)(((kbps % 1024ull) * 10ull) / 1024ull),
-        &r11_emmc_c18_ok ? r11_emmc_c18_ok : 0u, &r11_emmc_c18_fb ? r11_emmc_c18_fb : 0u,
-        &r11_emmc_gcc_cfg ? (r11_emmc_gcc_cfg & 0xffffu) : 0u,
-        &qcom_emmc_hc1 ? qcom_emmc_hc1 : 0u, &qcom_emmc_hc1_boot ? qcom_emmc_hc1_boot : 0u);
+      uint64_t wrb = &r11_emmc_wr_bytes ? r11_emmc_wr_bytes : 0ull;
+      uint64_t wrt = &r11_emmc_wr_ticks ? r11_emmc_wr_ticks : 0ull;
+      if (((++r11_emmc_flip) & 2u) && (&r11_rw_ok || wrb > 0)) {
+        uint64_t wkbps = (wrt > 0) ? ((wrb * f) / (wrt * 1024ull)) : 0ull;
+        snprintf(b,sizeof(b),"emmcW rw=%u/%x c=%u m=%u wr=%lluKiB %llu.%lluMB/s c25=%u/%u e=%x",
+          &r11_rw_ok ? r11_rw_ok : 0u, &r11_rw_err ? r11_rw_err : 0u,
+          &r11_emmc_cache_off ? r11_emmc_cache_off : 0u,
+          &r11_persist_mode ? r11_persist_mode : 0u,
+          (unsigned long long)(wrb >> 10), (unsigned long long)(wkbps / 1024ull),
+          (unsigned long long)(((wkbps % 1024ull) * 10ull) / 1024ull),
+          &r11_emmc_c25_ok ? r11_emmc_c25_ok : 0u,
+          &r11_emmc_c25_fb ? r11_emmc_c25_fb : 0u,
+          &r11_rw_last_err ? r11_rw_last_err : 0u);
+      } else {
+        uint64_t kbps = (rdb * f) / (rdt * 1024ull);
+        snprintf(b,sizeof(b),"emmc2 rd=%lluMiB spd=%llu.%lluMB/s c18=%u/%u gcc=%04x hc1=%02x/%02x",
+          (unsigned long long)(rdb >> 20), (unsigned long long)(kbps / 1024ull),
+          (unsigned long long)(((kbps % 1024ull) * 10ull) / 1024ull),
+          &r11_emmc_c18_ok ? r11_emmc_c18_ok : 0u, &r11_emmc_c18_fb ? r11_emmc_c18_fb : 0u,
+          &r11_emmc_gcc_cfg ? (r11_emmc_gcc_cfg & 0xffffu) : 0u,
+          &qcom_emmc_hc1 ? qcom_emmc_hc1 : 0u, &qcom_emmc_hc1_boot ? qcom_emmc_hc1_boot : 0u);
+      }
     } else {
       snprintf(b,sizeof(b),"emmc2 v4=%u hc1=%02x/%02x hc2=%04x/%04x w=%u bs=%u bc=%u sdm=%u ok=%u st=%08x de=%08x",
         &qcom_emmc_v4 ? qcom_emmc_v4 : 0u,

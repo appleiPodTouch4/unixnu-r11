@@ -518,9 +518,17 @@ struct DeviceWindow {
 
 static DeviceWindow gWindow = {nullptr, 0, 0};
 static DeviceWindow gSysOsWindow = {nullptr, 0, 0};
+static DeviceWindow gPersistWindow = {nullptr, 0, 0};
 static const void *gRamDevice = nullptr;
 static uint8_t *gRamBase = nullptr;
 static uint32_t gRamSectors = 0u;
+
+extern "C" {
+int qcom_emmc_write_blocks_locked (uint64_t lba, uint32_t count, const uint8_t *buf);
+int qcom_emmc_flush_cache (void);
+int qcom_emmc_cache_disabled (void);
+extern volatile uint32_t r11_rw_ok;
+}
 
 static void registerWindow (const void *device, uint32_t first, uint32_t sectors)
 {
@@ -533,6 +541,7 @@ static const DeviceWindow *windowFor (const void *device)
 {
   if (gWindow.device == device) return &gWindow;
   if (gSysOsWindow.device == device) return &gSysOsWindow;
+  if (gPersistWindow.device == device) return &gPersistWindow;
   return nullptr;
 }
 
@@ -615,6 +624,17 @@ IOReturn WayneBlockDevice::doSynchronizeCache (void)
 {
   if (this == gRamDevice) {
     return kIOReturnSuccess;
+  }
+  if (this == gPersistWindow.device) {
+    IOLock *lock = gIoLock;
+    IOLock *writeLock = gWriteLock;
+    if (!lock || !writeLock) return kIOReturnNotReady;
+    IOLockLock (writeLock);
+    IOLockLock (lock);
+    const int err = qcom_emmc_flush_cache ();
+    IOLockUnlock (lock);
+    IOLockUnlock (writeLock);
+    return err == 0 ? kIOReturnSuccess : kIOReturnIOError;
   }
   return synchronizeIo ();
 }
@@ -704,6 +724,10 @@ IOReturn WayneBlockDevice::reportWriteProtection (bool *isWriteProtected)
     *isWriteProtected = false;
     return kIOReturnSuccess;
   }
+  if (this == gPersistWindow.device) {
+    *isWriteProtected = (r11_rw_ok == 0u);
+    return kIOReturnSuccess;
+  }
   *isWriteProtected = !wayne_emmc_writable ();
   return kIOReturnSuccess;
 }
@@ -715,6 +739,10 @@ IOReturn WayneBlockDevice::getWriteCacheState (bool *enabled)
   }
   if (this == gRamDevice) {
     *enabled = false;
+    return kIOReturnSuccess;
+  }
+  if (this == gPersistWindow.device) {
+    *enabled = (qcom_emmc_cache_disabled () == 0);
     return kIOReturnSuccess;
   }
   IOLock *lock = gIoLock;
@@ -735,6 +763,10 @@ IOReturn WayneBlockDevice::setWriteCacheState (bool enabled)
 {
   if (this == gRamDevice) {
     return enabled ? kIOReturnUnsupported : kIOReturnSuccess;
+  }
+  if (this == gPersistWindow.device) {
+    if (enabled) return kIOReturnUnsupported;
+    return doSynchronizeCache ();
   }
   if (enabled) {
     return kIOReturnUnsupported;
@@ -877,9 +909,11 @@ IOReturn WayneBlockDevice::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 
       /* Admit the entire request before copying or issuing any write. A request
        * straddling Data's end must not write its legal prefix. The controller
        * rechecks admission for each chunk, including current write readiness. */
+      const bool isPersist = (this == gPersistWindow.device);
       IOLockLock (lock);
       const bool allowed = (nblks == 0u) ||
-          wayne_emmc_write_allowed (static_cast<UInt64> (windowFirst) + block, nblks);
+          (isPersist ? (r11_rw_ok > 0u) :
+           wayne_emmc_write_allowed (static_cast<UInt64> (windowFirst) + block, nblks));
       IOLockUnlock (lock);
       if (!allowed) {
         status = kIOReturnNotWritable;
@@ -900,16 +934,27 @@ IOReturn WayneBlockDevice::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 
         gWriteSpanStart = writeStart;
         wayne_io_trace_event (WAYNE_IO_TRACE_CARD_BEGIN, request,
                               static_cast<uint32_t> (done), ioFlags, cardBlock, chunk, bytes, 0u);
-        const uint32_t written = wayne_emmc_write (cardBlock, chunk, gWriteChunk);
-        if (written <= chunk) {
-          done += written;
-          actualByteCount += static_cast<UInt64> (written) * kBlockBytes;
-        }
-        /* The card may have committed all blocks before a subsequent clock
-         * restore/recovery failure revoked the write path. Preserve the byte
-         * count, but report that failure and stop before another chunk. */
-        if (written != chunk || !wayne_emmc_writable ()) {
-          status = kIOReturnIOError;
+        if (isPersist) {
+          const int werr = qcom_emmc_write_blocks_locked (
+              cardBlock, chunk, reinterpret_cast<const uint8_t *> (gWriteChunk));
+          if (werr == 0) {
+            done += chunk;
+            actualByteCount += static_cast<UInt64> (chunk) * kBlockBytes;
+          } else {
+            status = kIOReturnIOError;
+          }
+        } else {
+          const uint32_t written = wayne_emmc_write (cardBlock, chunk, gWriteChunk);
+          if (written <= chunk) {
+            done += written;
+            actualByteCount += static_cast<UInt64> (written) * kBlockBytes;
+          }
+          /* The card may have committed all blocks before a subsequent clock
+           * restore/recovery failure revoked the write path. Preserve the byte
+           * count, but report that failure and stop before another chunk. */
+          if (written != chunk || !wayne_emmc_writable ()) {
+            status = kIOReturnIOError;
+          }
         }
         wayne_io_trace_event (WAYNE_IO_TRACE_CARD_END, request,
                               static_cast<uint32_t> (done),
@@ -979,6 +1024,9 @@ IOReturn WayneBlockDevice::doSynchronize (UInt64 block, UInt64 nblks,
   }
   /* Flushing the card also satisfies a barrier-only request, and includes all
    * prior requests even when the caller gives a restricted range. */
+  if (this == gPersistWindow.device) {
+    return doSynchronizeCache ();
+  }
   return synchronizeIo ();
 }
 
@@ -1986,6 +2034,141 @@ extern "C" int r11_wait_apfs_volume (char *outPath, unsigned cap, dev_t *outDev)
     }
     IOSleep (200);
   }
+  return 0;
+}
+
+extern "C" int r11_publish_emmc_data (uint64_t lba, uint64_t sectors,
+                                       char *outPath, unsigned cap, dev_t *outDev)
+{
+  const uint64_t kExpectedLba = 10944512ull + 0x1000000ull;
+  const uint64_t kExpectedSectors = 0x100000ull;
+  if (r11_rw_ok == 0u || lba != kExpectedLba || sectors != kExpectedSectors ||
+      !outPath || cap < 16u) {
+    snprintf (r11_vol_info, sizeof (r11_vol_info), "pm:badarg");
+    return 0;
+  }
+  outPath[0] = 0;
+  uint8_t sb[512];
+  if (!wayne_emmc_read (lba, 1u, sb) || memcmp (sb + 0x20, "NXSB", 4u) != 0) {
+    snprintf (r11_vol_info, sizeof (r11_vol_info), "pm:nonxsb");
+    return 0;
+  }
+  IOPlatformExpert *platform = IOService::getPlatform ();
+  WayneBlockDevice *dev = new WayneBlockDevice;
+  if (!platform || !dev || !dev->init (nullptr)) {
+    snprintf (r11_vol_info, sizeof (r11_vol_info), "pm:devinit");
+    return 0;
+  }
+  gPersistWindow.device = dev;
+  gPersistWindow.first = static_cast<uint32_t> (lba);
+  gPersistWindow.sectors = static_cast<uint32_t> (sectors);
+  if (!dev->attach (platform) || !dev->start (platform)) {
+    gPersistWindow.device = nullptr;
+    snprintf (r11_vol_info, sizeof (r11_vol_info), "pm:devstart");
+    return 0;
+  }
+  const OSMetaClass *driverMeta = lookupMetaClass ("IOBlockStorageDriver");
+  IOService *driver = driverMeta ? static_cast<IOService *> (driverMeta->alloc ()) : nullptr;
+  if (!driver || !driver->init (nullptr) || !driver->attach (dev) || !driver->start (dev)) {
+    snprintf (r11_vol_info, sizeof (r11_vol_info), "pm:drvstart");
+    return 0;
+  }
+  IORegistryEntry *mediaEntry = driver->getChildEntry (gIOServicePlane);
+  IOMedia *dataMedia = mediaEntry ? static_cast<IOMedia *> (mediaEntry->metaCast ("IOMedia")) : nullptr;
+  if (!dataMedia) {
+    snprintf (r11_vol_info, sizeof (r11_vol_info), "pm:nomedia");
+    return 0;
+  }
+  OSSharedPtr<OSString> hint = OSString::withCString (kApfsContentHint);
+  if (hint) {
+    dataMedia->setProperty (kContentHintKey, hint.get ());
+  }
+  dataMedia->registerService ();
+  IOSleep (100);
+
+  const OSMetaClass *schemeMeta = lookupMetaClass ("AppleAPFSContainerScheme");
+  IOService *scheme = schemeMeta ? static_cast<IOService *> (schemeMeta->alloc ()) : nullptr;
+  OSSharedPtr<OSDictionary> props = OSDictionary::withCapacity (5u);
+  OSSharedPtr<OSNumber> scoreNum = OSNumber::withNumber (kApfsSchemeProbeScore, 32);
+  const bool propsOk = scheme && props && scoreNum &&
+      setDictionaryString (props.get (), "IOClass", "AppleAPFSContainerScheme") &&
+      setDictionaryString (props.get (), "IOMatchCategory", "IOStorage") &&
+      setDictionaryString (props.get (), "CFBundleIdentifier", "com.apple.filesystems.apfs") &&
+      setDictionaryString (props.get (), "IOProviderClass", "IOMedia") &&
+      props->setObject ("IOProbeScore", scoreNum.get ());
+  SInt32 score = static_cast<SInt32> (kApfsSchemeProbeScore);
+  if (!propsOk || !scheme->init (props.get ()) || !scheme->attach (dataMedia) ||
+      !scheme->probe (dataMedia, &score) || !scheme->start (dataMedia)) {
+    snprintf (r11_vol_info, sizeof (r11_vol_info), "pm:scheme0");
+    return 0;
+  }
+  scheme->registerService ();
+  IOSleep (100);
+  OSSharedPtr<OSIterator> ch = scheme->getChildIterator (gIOServicePlane);
+  IOService *apfsMedia = ch ? OSDynamicCast (IOService, ch->getNextObject ()) : nullptr;
+  if (!apfsMedia) {
+    snprintf (r11_vol_info, sizeof (r11_vol_info), "pm:noapfsM");
+    return 0;
+  }
+  gRamApfsDone = 0;
+  gRamApfsContainer = nullptr;
+  gRamApfsJob.providerIndex = 2u;
+  gRamApfsJob.scheme = scheme;
+  gRamApfsJob.media = apfsMedia;
+  scheme->retain ();
+  apfsMedia->retain ();
+  if (!gRamApfsCall) {
+    gRamApfsCall = thread_call_allocate_with_options (
+        wayneApfsContainerCall, &gRamApfsJob,
+        THREAD_CALL_PRIORITY_HIGH, THREAD_CALL_OPTIONS_ONCE);
+  }
+  if (!gRamApfsCall || thread_call_enter (gRamApfsCall)) {
+    snprintf (r11_vol_info, sizeof (r11_vol_info), "pm:nothd");
+    return 0;
+  }
+  for (uint32_t i = 0u; i < 100u && !gRamApfsDone; i++) {
+    IOSleep (200);
+  }
+  if (!gRamApfsDone || !gRamApfsContainer) {
+    snprintf (r11_vol_info, sizeof (r11_vol_info), "pm:ctimeo");
+    return 0;
+  }
+  for (uint32_t attempt = 0u; attempt < 50u; attempt++) {
+    OSSharedPtr<OSDictionary> matching = IOService::serviceMatching ("IOMedia");
+    OSSharedPtr<OSIterator> vit = matching ? IOService::getMatchingServices (matching.get ()) : nullptr;
+    if (vit) {
+      while (OSObject *obj = vit->getNextObject ()) {
+        IOService *v = OSDynamicCast (IOService, obj);
+        if (!v || v == dataMedia || v == apfsMedia || v == gWholeMedia) continue;
+        OSSharedPtr<OSObject> bsdObj = v->copyProperty ("BSD Name");
+        OSString *bsd = OSDynamicCast (OSString, bsdObj.get ());
+        const char *bn = bsd ? bsd->getCStringNoCopy () : nullptr;
+        if (!bn || strncmp (bn, "disk", 4u) != 0) continue;
+        if (bn[4] < '2' || bn[4] > '9' || !strchr (bn + 5, 's')) continue;
+        OSSharedPtr<OSObject> ctObj = v->copyProperty ("Content");
+        OSString *ct = OSDynamicCast (OSString, ctObj.get ());
+        const char *cts = ct ? ct->getCStringNoCopy () : nullptr;
+        if (cts && (strncmp (cts, "EF57347C", 8u) == 0 || strcmp (cts, "Apple_APFS") == 0)) continue;
+        OSSharedPtr<OSObject> uuidObj = v->copyProperty ("UUID");
+        OSString *uuid = OSDynamicCast (OSString, uuidObj.get ());
+        const char *u = uuid ? uuid->getCStringNoCopy () : "?";
+        if (strncmp (u, "97A3EB1A", 8u) == 0 || strncmp (u, "97a3eb1a", 8u) == 0) continue;
+        OSSharedPtr<OSObject> majObj = v->copyProperty ("BSD Major");
+        OSSharedPtr<OSObject> minObj = v->copyProperty ("BSD Minor");
+        OSNumber *maj = OSDynamicCast (OSNumber, majObj.get ());
+        OSNumber *min = OSDynamicCast (OSNumber, minObj.get ());
+        snprintf (outPath, cap, "/dev/%s", bn);
+        const char *nm = v->getName () ? v->getName () : "?";
+        snprintf (r11_vol_info, sizeof (r11_vol_info), "P:%.12s/%.8s", nm, u);
+        if (outDev && maj && min) {
+          *outDev = static_cast<dev_t> ((maj->unsigned32BitValue () << 24) | (min->unsigned32BitValue () & 0xffffffu));
+        }
+        return 1;
+      }
+    }
+    IOSleep (100);
+  }
+  snprintf (r11_vol_info, sizeof (r11_vol_info), "pm:novol");
   return 0;
 }
 
