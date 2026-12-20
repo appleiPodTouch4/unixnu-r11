@@ -736,7 +736,7 @@
  
  done:
 +	if (error == ENOPOLICY && strcmp(target, "Sandbox") == 0) {
-+		if (uap->call == 1 || uap->call == 2 || uap->call == 4 || uap->call == 6 || uap->call == 7) {
++		if (uap->call == 0 || uap->call == 1 || uap->call == 2 || uap->call == 4 || uap->call == 6 || uap->call == 7) {
 +			error = 0;
 +		} else if (uap->call == 5 && uap->arg) {
 +			uint64_t r11_tok = 0;
