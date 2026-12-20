@@ -60,6 +60,7 @@ volatile uint32_t native_legacy_client_calls, native_legacy_client_type;
 volatile int native_legacy_client_pid, native_legacy_client_status = -1;
 volatile uint64_t native_legacy_client_task, native_legacy_client_object;
 char native_legacy_client_class[64];
+char native_legacy_client_name[32];
 volatile uint32_t native_legacy_prepare_calls, native_legacy_prepare_reason, native_legacy_prepare_attempts;
 volatile uint32_t native_legacy_frame_count;
 volatile uint32_t native_legacy_frame_kind[32];
@@ -246,6 +247,7 @@ void native_legacy_client_enter(task_t task, uint32_t type) {
     native_legacy_client_task = (uintptr_t)task;
     native_legacy_client_type = type;
     native_legacy_client_pid = proc_selfpid();
+    proc_selfname(native_legacy_client_name, sizeof(native_legacy_client_name));
 }
 
 void native_legacy_client_observed(IOReturn status, IOUserClient *client) {
