@@ -1296,9 +1296,11 @@ static void draw(unsigned now) {
           } else if (&r11_sb_main_tx && r11_sb_main_tx >= 400) {
             static uint32_t r11_sb_flip = 0;
             extern char r11_sb_dst_proc[24] __attribute__((weak_import));
+            extern char r11_bb_open_log[96] __attribute__((weak_import));
+            extern uint32_t r11_bb_open_n __attribute__((weak_import));
             extern volatile uint32_t r11_ms_ex, r11_ms_st;
             extern char r11_ms_crash[320];
-            unsigned ph = ((++r11_sb_flip) >> 1) % 5;
+            unsigned ph = ((++r11_sb_flip) >> 1) % 4;
             if (ph == 0) {
               snprintf(x1,sizeof(x1),"SB %u/%u m=%u/%u in=%u dst=%.18s brx=%u",
                 &r11_sb_msg_tx?r11_sb_msg_tx:0u, &r11_sb_msg_rx?r11_sb_msg_rx:0u,
@@ -1315,10 +1317,13 @@ static void draw(unsigned now) {
                 is_in ? "SB-M" : "SB-U",
                 (unsigned long long)(&r11_sb_main_slide?r11_sb_main_slide:0ull), bt);
             } else if (ph == 1) {
-              snprintf(x1,sizeof(x1),"BB p=%u sp=%u %u/%u s=%u in=%u d=%.14s/%.14s",
-                &r11_prf_pid?r11_prf_pid:0u, &r11_prf_spawns?r11_prf_spawns:0u,
+              extern volatile uint32_t native_legacy_vsync_events[6] __attribute__((weak_import));
+              snprintf(x1,sizeof(x1),"BB p=%u %u/%u vs=%u/%u/%u d=%.14s/%.14s",
+                &r11_prf_pid?r11_prf_pid:0u,
                 &r11_prf_tx?r11_prf_tx:0u, &r11_prf_rx?r11_prf_rx:0u,
-                &r11_prf_sync_tx?r11_prf_sync_tx:0u, &r11_prf_in?r11_prf_in:0u,
+                &native_legacy_vsync_events?native_legacy_vsync_events[0]:0u,
+                &native_legacy_vsync_events?native_legacy_vsync_events[1]:0u,
+                &native_legacy_vsync_events?native_legacy_vsync_events[2]:0u,
                 (&r11_prf_dst && r11_prf_dst[0])?r11_prf_dst:"-",
                 (&r11_prf_last_dst && r11_prf_last_dst[0])?r11_prf_last_dst:"-");
               unsigned pin = (&r11_prf_in && r11_prf_in);
@@ -1326,44 +1331,39 @@ static void draw(unsigned now) {
                 ? ((&r11_prf_bt && r11_prf_bt[0]) ? r11_prf_bt : "-")
                 : ((&r11_prf_ulock_bt && r11_prf_ulock_bt[0]) ? r11_prf_ulock_bt :
                    ((&r11_prf_bt && r11_prf_bt[0]) ? r11_prf_bt : "-"));
-              snprintf(x2,sizeof(x2),"%s sl=%llx %.66s",
-                pin ? "BB-M" : "BB-U",
-                (unsigned long long)(&r11_prf_slide?r11_prf_slide:0ull), pbt);
-            } else if (ph == 2) {
-              extern volatile uint32_t native_legacy_vsync_events[6] __attribute__((weak_import));
-              snprintf(x1,sizeof(x1),"BB vs=%u/%u/%u/%u u=%u %.18s|%.18s",
-                &native_legacy_vsync_events?native_legacy_vsync_events[0]:0u,
-                &native_legacy_vsync_events?native_legacy_vsync_events[1]:0u,
-                &native_legacy_vsync_events?native_legacy_vsync_events[2]:0u,
-                &native_legacy_vsync_events?native_legacy_vsync_events[4]:0u,
-                &r11_prf_ulock_n?r11_prf_ulock_n:0u,
-                (&r11_prf_svc && r11_prf_svc[0][0])?r11_prf_svc[0]:"-",
-                (&r11_sb_svc && r11_sb_svc[0][0])?r11_sb_svc[0]:"-");
-              snprintf(x2,sizeof(x2),"BB-OP %.76s",
+              snprintf(x2,sizeof(x2),"%s %.36s | %.40s",
+                pin ? "BB-M" : "BB-U", pbt,
                 (&r11_prf_path && r11_prf_path[0])?r11_prf_path:"-");
-            } else if (ph == 3) {
+            } else if (ph == 2) {
               snprintf(x1,sizeof(x1),"MFB c=%u e=%u sf=%u/%u bs=%u/%u ca=%u/%u l=%u",
                 r11_mfb_calls, r11_mfb_errs, r11_surf_calls, r11_surf_errs,
                 &r11_bb_bs_tx?r11_bb_bs_tx:0u, &r11_sb_bs_tx?r11_sb_bs_tx:0u,
                 &r11_sb_ca_n?r11_sb_ca_n:0u, &r11_bb_ca_rx?r11_bb_ca_rx:0u,
                 &r11_sb_ca_last?r11_sb_ca_last:0u);
-              snprintf(x2,sizeof(x2),"MFB-S %u:%x %u:%x %u:%x %u:%x %u:%x %u:%x %u:%x",
-                r11_mfb_sel[0], (unsigned)r11_mfb_rc[0],
-                r11_mfb_sel[1], (unsigned)r11_mfb_rc[1],
-                r11_mfb_sel[2], (unsigned)r11_mfb_rc[2],
-                r11_mfb_sel[3], (unsigned)r11_mfb_rc[3],
-                r11_mfb_sel[4], (unsigned)r11_mfb_rc[4],
-                r11_mfb_sel[5], (unsigned)r11_mfb_rc[5],
-                r11_mfb_sel[6], (unsigned)r11_mfb_rc[6]);
+              snprintf(x2,sizeof(x2),"MS %u:%x %u:%x %u:%x %u:%x %u:%x %u:%x %u:%x %u:%x %u:%x %u:%x %u:%x %u:%x",
+                r11_mfb_sel[0], (unsigned)r11_mfb_rc[0]&0xfffu,
+                r11_mfb_sel[1], (unsigned)r11_mfb_rc[1]&0xfffu,
+                r11_mfb_sel[2], (unsigned)r11_mfb_rc[2]&0xfffu,
+                r11_mfb_sel[3], (unsigned)r11_mfb_rc[3]&0xfffu,
+                r11_mfb_sel[4], (unsigned)r11_mfb_rc[4]&0xfffu,
+                r11_mfb_sel[5], (unsigned)r11_mfb_rc[5]&0xfffu,
+                r11_mfb_sel[6], (unsigned)r11_mfb_rc[6]&0xfffu,
+                r11_mfb_sel[7], (unsigned)r11_mfb_rc[7]&0xfffu,
+                r11_mfb_sel[8], (unsigned)r11_mfb_rc[8]&0xfffu,
+                r11_mfb_sel[9], (unsigned)r11_mfb_rc[9]&0xfffu,
+                r11_mfb_sel[10], (unsigned)r11_mfb_rc[10]&0xfffu,
+                r11_mfb_sel[11], (unsigned)r11_mfb_rc[11]&0xfffu);
             } else {
-              snprintf(x1,sizeof(x1),"CA 231=%u/%u 331=%u/%u(rc=%x) ms=%u(%x) s0=%.20s",
+              snprintf(x1,sizeof(x1),"CA 231=%u/%u 331=%u/%u(%x) o=%u %.44s",
                 &r11_sb_cas_tx?r11_sb_cas_tx:0u, &r11_bb_cas_rx?r11_bb_cas_rx:0u,
                 &r11_bb_cas_tx?r11_bb_cas_tx:0u, &r11_sb_cas_rx?r11_sb_cas_rx:0u,
                 &r11_sb_cas_rc?r11_sb_cas_rc:0u,
+                &r11_bb_open_n?r11_bb_open_n:0u,
+                (&r11_bb_open_log && r11_bb_open_log[0])?r11_bb_open_log:"-");
+              snprintf(x2,sizeof(x2),"MS=%u(%x) %.24s | %.42s",
                 r11_ms_ex, r11_ms_st,
-                (&r11_sb_svc && r11_sb_svc[0][0])?r11_sb_svc[0]:"-");
-              const char *msbt = r11_ms_crash[0] ? r11_ms_crash : "-";
-              snprintf(x2,sizeof(x2),"MS-AB %.80s", msbt);
+                (&r11_sb_svc && r11_sb_svc[0][0])?r11_sb_svc[0]:"-",
+                r11_ms_crash[0]?r11_ms_crash:"-");
             }
           } else {
             snprintf(x1,sizeof(x1),"SB %u/%u m=%u/%u | LSD %u/%u ex=%u brx=%u",
