@@ -604,17 +604,18 @@ static void r11TouchThreadMain(void *, wait_result_t) {
       const uint8_t objType = p[0] & 0x0Fu;
       // RMI4 F12 object type: 1=finger, 2=stylus, 6=gloved finger
       if (objType == 1u || objType == 2u || objType == 6u) {
-        const uint32_t x = (static_cast<uint32_t>(p[2]) << 8u) | p[1];
-        const uint32_t y = (static_cast<uint32_t>(p[4]) << 8u) | p[3];
-        if (x < gAbsX && y < gAbsY) {
-          downMask[i] = 1u;
-          xCoords[i] = static_cast<int>(x);
-          yCoords[i] = static_cast<int>(y);
-          activeMask |= (1u << i);
-          lastX = x;
-          lastY = y;
-          anyDown = true;
-        }
+        uint32_t x = (static_cast<uint32_t>(p[2]) << 8u) | p[1];
+        uint32_t y = (static_cast<uint32_t>(p[4]) << 8u) | p[3];
+        // 边缘坐标钳位而非丢弃，改善底部小横条与四边起手滑动灵敏度
+        if (x >= gAbsX) x = gAbsX - 1u;
+        if (y >= gAbsY) y = gAbsY - 1u;
+        downMask[i] = 1u;
+        xCoords[i] = static_cast<int>(x);
+        yCoords[i] = static_cast<int>(y);
+        activeMask |= (1u << i);
+        lastX = x;
+        lastY = y;
+        anyDown = true;
       }
     }
 
@@ -628,7 +629,7 @@ static void r11TouchThreadMain(void *, wait_result_t) {
     if (anyDown || prevAnyDown) {
       const uint64_t nowTicks = readCounter();
       bool shouldSend = (activeMask != lastSentMask);
-      if (!shouldSend && anyDown && (nowTicks - lastSentTicks) >= 12ULL * gTicksPerMs) {
+      if (!shouldSend && anyDown && (nowTicks - lastSentTicks) >= 6ULL * gTicksPerMs) {
         for (uint32_t i = 0; i < kRmiMaxFingers; i++) {
           if (downMask[i]) {
             int dx = xCoords[i] - lastSentX[i]; if (dx < 0) dx = -dx;

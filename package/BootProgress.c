@@ -495,6 +495,17 @@ struct BootR11TouchTelemetry {
   uint32_t hid_last_xy, hid_queue_enqueued, hid_queue_dropped, hid_ent_fail;
 };
 extern volatile struct BootR11TouchTelemetry gR11TouchTelemetry __attribute__((weak_import));
+struct BootR11UsbTelemetry {
+  uint32_t magic, state, gsnpsid, ghwparams0, ghwparams1;
+  uint32_t gdsc_before, gdsc_after, cbcr_master, cbcr_sleep, cbcr_utmi, cbcr_ahb2phy, cbcr_aggre2, cbcr_cfgnoc;
+  uint32_t qscratch_gcfg, qscratch_hsphy, gctl, gusb2phycfg, dcfg, dctl, dsts, dma_phys_lo, dma_phys_hi;
+  uint32_t events_total, resets, connect_dones, disconnects, setups, last_setup_lo, last_setup_hi;
+  uint32_t configured, dtr, tx_packets, tx_bytes, rx_packets, rx_bytes, cmd_timeouts, last_evt, poll_loops;
+  uint32_t ep0_phase, cmd_errors, stalls, set_line_coding_cnt, set_ctrl_line_cnt;
+  uint32_t setup_hist_lo[8], setup_hist_hi[8], evt_hist[8];
+  uint32_t mux_version, mux_rx_pkts, mux_tx_pkts, mux_syns, mux_connects, mux_rsts, mux_rx_bytes, mux_tx_bytes, mux_last_dport, mux_last_err;
+};
+extern volatile struct BootR11UsbTelemetry gR11UsbTelemetry __attribute__((weak_import));
 extern volatile uint32_t native_legacy_guard_slot __attribute__((weak_import));
 extern volatile uint32_t native_legacy_prepare_calls __attribute__((weak_import));
 extern volatile uint32_t native_legacy_prepare_reason __attribute__((weak_import));
@@ -1620,7 +1631,9 @@ void boot_progress_putc(char c) {
   // returns before its own mirror hook), so the USB console mirror is fed from this path too.
   {
     extern void sirius_usb_log_char(char);
+    extern void r11_usb_console_putc(int) __attribute__((weak_import));
     sirius_usb_log_char(c);
+    if (r11_usb_console_putc) r11_usb_console_putc((unsigned char)c);
   }
   if (!enabled || !take()) return;
   bp_char(&state,c);
@@ -2187,6 +2200,13 @@ static void crash_banner(unsigned now) {
       tt->hid_touch_events,tt->hid_touch_downs,tt->hid_touch_ups,
       tt->hid_queue_enqueued,tt->hid_queue_dropped,tt->hid_ent_fail,
       tt->hid_last_xy>>16,tt->hid_last_xy&0xffffu,tt->touch_last_raw0);
+  }
+  if(&gR11UsbTelemetry) {
+    const volatile struct BootR11UsbTelemetry *ut=&gR11UsbTelemetry;
+    snprintf(rows[n++],120,"USB2  st=%x id=%x cfg=%u dtr=%u ev=%u r=%u s=%u tx=%u rx=%u ce=%u/%u sl=%x",
+      ut->state,ut->gsnpsid,ut->configured,ut->dtr,ut->events_total,
+      ut->resets,ut->setups,ut->tx_bytes,ut->rx_bytes,
+      ut->cmd_errors,ut->stalls,ut->last_setup_lo);
   }
   // GPU CPU-cache maintenance (all passes: submissions, completions, allocations) since the last paint and in total, per submission,
   // the longest single pass and how much memory user BOs hold write-combined.
