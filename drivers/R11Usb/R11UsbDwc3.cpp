@@ -3,15 +3,15 @@
  * for Xiaomi Mi 6X (wayne, Qualcomm SDM660, ssusb@0x0a800000, QSCRATCH@0x0a8f8800,
  * direct physical DMA, no SMMU).
  *
- * Mode 1 (default, wayne-usb-mode=1): Composite Apple iPad (VID 0x05AC / PID 0x12AB):
- *   - MI_00: Still Image / PTP placeholder (0x06/0x01/0x01)
- *   - MI_01: Apple USBMux (0xFF/0xFE/0x02, Bulk OUT 0x02 / Bulk IN 0x83)
- *            bridging Apple usbmux v1/v2 frames directly to XNU BSD loopback 127.0.0.1:<port>
- *            (lockdownd:62078, syslog_relay, etc.)
- *   - MI_02+MI_03 (IAD): Standard USB CDC-ACM Serial (EP 0x82/0x81/0x01)
- *            streaming real-time XNU kernel console & interactive status commands.
+ * Mode 1 (default, r11-usb-mode=1): Apple iPad (VID 0x05AC / PID 0x12AB) with 3 configurations:
+ *   - Config 1 (bConfigurationValue=1): MI_00 PTP placeholder (0x06/0x01/0x01)
+ *   - Config 2 (bConfigurationValue=2): MI_00 PTP placeholder (0x06/0x01/0x01)
+ *   - Config 3 (bConfigurationValue=3): MI_00 PTP + MI_01 Apple USBMux (0xFF/0xFE/0x02,
+ *     Bulk OUT 0x02 / Bulk IN 0x83), bridging Apple usbmux v1/v2 frames directly to
+ *     XNU BSD loopback 127.0.0.1:<port> (lockdownd:62078, syslog_relay, etc.)
+ *   (macOS sets kCDCDoNotMatchThisDevice=Yes on 0x05AC:0x12AB, so Config 3 omits CDC-ACM.)
  *
- * Mode 0 (wayne-usb-mode=0): Standalone CDC-ACM Serial (VID 0x0525 / PID 0xA4A7).
+ * Mode 0 (r11-usb-mode=0): Standalone CDC-ACM Serial (VID 0x0525 / PID 0xA4A7).
  */
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
@@ -32,15 +32,21 @@ extern "C" {
 
 #include "R11UsbDwc3.h"
 #include "../R11Touch/R11TouchTelemetry.h"
+#include "../R11Battery/R11Battery.h"
 
 #define gUsbTel gR11UsbTelemetry
 #define wayne_usb_console_putc r11_usb_console_putc
 
 extern "C" {
 extern volatile struct R11TouchTelemetry gR11TouchTelemetry __attribute__((weak_import));
+extern volatile struct R11BatteryTelemetry gR11BatteryTelemetry __attribute__((weak_import));
 extern volatile uint32_t native_legacy_frame_count __attribute__((weak_import));
 extern volatile uint32_t native_legacy_transfer_calls __attribute__((weak_import));
 extern volatile uint32_t native_legacy_swap_validation_calls __attribute__((weak_import));
+extern int boot_reset_bootloader(char *, unsigned) __attribute__((weak_import));
+extern size_t boot_progress_spawn_rows(char *out, size_t cap) __attribute__((weak_import));
+extern unsigned long boot_diag_proc_threads(const char *target, char *out, unsigned long cap) __attribute__((weak_import));
+extern volatile int sheng_watchdog_policy_status __attribute__((weak_import));
 }
 
 namespace {
@@ -183,7 +189,8 @@ static uint64_t  gDmaPhys = 0ULL;
 
 static volatile uint32_t gQuiesceRequested = 0u;
 static volatile uint32_t gQuiesced         = 0u;
-static uint32_t gUsbMode = 0u; /* 0 = 独立 CDC-ACM 串口 (macOS 兼容), 1 = Apple USBMux + CDC-ACM 复合模式 */
+static volatile uint32_t gRebootRequested  = 0u;
+static uint32_t gUsbMode = 1u; /* 1 = Apple iPad USBMux (0x05AC:0x12AB), 0 = 独立 CDC-ACM 串口 (0x0525:0xA4A7) */
 
 /* Control transfer state */
 enum Ep0Phase {
@@ -209,6 +216,7 @@ static bool     gEp2OutActive  = false;
 static bool     gEp3InActive   = false;
 static bool     gMuxNeedZlp    = false;
 static bool     gConfigured    = false;
+static uint8_t  gConfigValue   = 0u;
 static uint32_t gDtr           = 0u;
 static uint32_t gEvPos         = 0u;
 static bool     gEp0ThreeStage = false;
@@ -219,7 +227,7 @@ static uint8_t  gLineCoding[7] = { 0x00, 0xc2, 0x01, 0x00, 0x00, 0x00, 0x08 }; /
  * USB Descriptors
  * ============================================================================ */
 
-/* Mode 1: Composite Apple iPad (0x05AC:0x12AB) — USBMux (MI_01) + CDC-ACM (MI_02+MI_03) */
+/* Mode 1: Apple iPad (0x05AC:0x12AB) — 3 configurations matching macOS usbmuxd */
 static const uint8_t kAppleDevDesc[18] = {
   18, 0x01,                   /* bLength, DEVICE */
   0x00, 0x02,                 /* bcdUSB 2.00 */
@@ -229,7 +237,7 @@ static const uint8_t kAppleDevDesc[18] = {
   0xAB, 0x12,                 /* idProduct 0x12AB (iPad) */
   0x00, 0x01,                 /* bcdDevice 1.00 */
   1, 2, 3,                    /* iManufacturer, iProduct, iSerialNumber */
-  1                           /* bNumConfigurations */
+  3                           /* bNumConfigurations */
 };
 
 static const uint8_t kAppleDevQualDesc[10] = {
@@ -237,51 +245,39 @@ static const uint8_t kAppleDevQualDesc[10] = {
   0x00, 0x02,
   0x00, 0x00, 0x00,
   64,
-  1, 0
+  3, 0
 };
 
-/* Total = 9 + 23 + 8 + 35 + 23 = 98 bytes (bNumInterfaces = 3):
- *   MI_00: Apple USBMux (0xFF/0xFE/0x02, EP 0x02 Bulk OUT / EP 0x83 Bulk IN)
- *          Matches AppleUsbMux_Install (VID_05AC&PID_12AB&RESTORE_MODE&MI_00)
- *   MI_01+MI_02 (IAD): Standard USB CDC-ACM Serial (EP 0x82/0x81/0x01)
- */
-static const uint8_t kAppleCfgDescHS[98] = {
+/* Config 1 (bConfigurationValue=1): PTP placeholder (18 bytes) */
+static const uint8_t kAppleCfg1Desc[18] = {
+  9, 0x02, 18, 0, 1, 1, 0, 0xC0, 250,
+  9, 0x04, 0, 0, 0, 0x06, 0x01, 0x01, 0,
+};
+
+/* Config 2 (bConfigurationValue=2): PTP placeholder (18 bytes) */
+static const uint8_t kAppleCfg2Desc[18] = {
+  9, 0x02, 18, 0, 1, 2, 0, 0xC0, 250,
+  9, 0x04, 0, 0, 0, 0x06, 0x01, 0x01, 0,
+};
+
+/* Config 3 (bConfigurationValue=3): IF0 PTP + IF1 Apple USBMux (41 bytes) */
+static const uint8_t kAppleCfg3DescHS[41] = {
   /* Configuration Descriptor (9) */
-  9, 0x02, 98, 0, 3, 1, 0, 0xC0, 250,
-  /* Interface 0 (MI_00): Apple USBMux (9 + 7 + 7 = 23) */
-  9, 0x04, 0, 0, 2, 0xFF, 0xFE, 0x02, 4,
+  9, 0x02, 41, 0, 2, 3, 0, 0xC0, 250,
+  /* Interface 0: PTP placeholder (9) */
+  9, 0x04, 0, 0, 0, 0x06, 0x01, 0x01, 0,
+  /* Interface 1: Apple USBMux (9 + 7 + 7 = 23) */
+  9, 0x04, 1, 0, 2, 0xFF, 0xFE, 0x02, 4,
   7, 0x05, 0x02, 0x02, 0x00, 0x02, 0,  /* EP 0x02 Bulk OUT 512 */
   7, 0x05, 0x83, 0x02, 0x00, 0x02, 0,  /* EP 0x83 Bulk IN  512 */
-  /* IAD grouping Interface 1 + 2 for CDC-ACM (8) */
-  8, 0x0B, 1, 2, 0x02, 0x02, 0x01, 0,
-  /* Interface 1 (MI_01): CDC Communication (9 + 5 + 5 + 4 + 5 + 7 = 35) */
-  9, 0x04, 1, 0, 1, 0x02, 0x02, 0x01, 0,
-  5, 0x24, 0x00, 0x10, 0x01,           /* Header */
-  5, 0x24, 0x01, 0x00, 2,              /* Call Mgmt -> data IF 2 */
-  4, 0x24, 0x02, 0x02,                 /* ACM */
-  5, 0x24, 0x06, 1, 2,                 /* Union master=1, slave=2 */
-  7, 0x05, 0x82, 0x03, 16, 0, 9,       /* EP 0x82 Intr IN 16 */
-  /* Interface 2 (MI_02): CDC Data (9 + 7 + 7 = 23) */
-  9, 0x04, 2, 0, 2, 0x0A, 0x00, 0x00, 0,
-  7, 0x05, 0x81, 0x02, 0x00, 0x02, 0,  /* EP 0x81 Bulk IN  512 */
-  7, 0x05, 0x01, 0x02, 0x00, 0x02, 0,  /* EP 0x01 Bulk OUT 512 */
 };
 
-static const uint8_t kAppleCfgDescFS[98] = {
-  9, 0x07, 98, 0, 3, 1, 0, 0xC0, 250,
-  9, 0x04, 0, 0, 2, 0xFF, 0xFE, 0x02, 4,
+static const uint8_t kAppleCfg3DescFS[41] = {
+  9, 0x07, 41, 0, 2, 3, 0, 0xC0, 250,
+  9, 0x04, 0, 0, 0, 0x06, 0x01, 0x01, 0,
+  9, 0x04, 1, 0, 2, 0xFF, 0xFE, 0x02, 4,
   7, 0x05, 0x02, 0x02, 64, 0, 0,
   7, 0x05, 0x83, 0x02, 64, 0, 0,
-  8, 0x0B, 1, 2, 0x02, 0x02, 0x01, 0,
-  9, 0x04, 1, 0, 1, 0x02, 0x02, 0x01, 0,
-  5, 0x24, 0x00, 0x10, 0x01,
-  5, 0x24, 0x01, 0x00, 2,
-  4, 0x24, 0x02, 0x02,
-  5, 0x24, 0x06, 1, 2,
-  7, 0x05, 0x82, 0x03, 16, 0, 9,
-  9, 0x04, 2, 0, 2, 0x0A, 0x00, 0x00, 0,
-  7, 0x05, 0x81, 0x02, 64, 0, 0,
-  7, 0x05, 0x01, 0x02, 64, 0, 0,
 };
 
 /* Mode 0: Standalone CDC-ACM (0x0525:0xA4A7) fallback */
@@ -333,7 +329,10 @@ static constexpr uint32_t MUX_V2_MAGIC      = 0xfeedfaceu;
 static constexpr uint8_t  kTcpFin = 0x01u;
 static constexpr uint8_t  kTcpSyn = 0x02u;
 static constexpr uint8_t  kTcpRst = 0x04u;
+static constexpr uint8_t  kTcpPsh = 0x08u;
 static constexpr uint8_t  kTcpAck = 0x10u;
+
+static constexpr uint16_t kMuxDiagPort    = 62099u;
 
 static constexpr uint32_t kMaxMuxConns    = 8u;
 static constexpr uint32_t kMuxTxQSlots    = 16u;
@@ -343,6 +342,7 @@ static constexpr uint32_t kMuxRxReasmMax  = 24576u;
 struct MuxConn {
   bool     active     = false;
   bool     connecting = false;
+  bool     is_diag    = false;
   uint16_t sport      = 0u; /* host ephemeral port */
   uint16_t dport      = 0u; /* device loopback port (e.g. 62078) */
   uint32_t tx_seq     = 0u; /* device -> host byte seq */
@@ -446,6 +446,85 @@ static void muxCloseConn(MuxConn &c)
   }
   c.active = false;
   c.connecting = false;
+  c.is_diag = false;
+}
+
+static uint32_t gDiagLogLen = 0u;
+static uint8_t  gDiagBuf[16384];
+
+static void muxDiagSendSlice(const MuxConn &c, const uint8_t *data, uint32_t len)
+{
+  const uint32_t chunkMax = 3500u;
+  uint32_t sendLen = (len > chunkMax) ? chunkMax : len;
+  if (sendLen > 0u) {
+    muxSendTcp(c.dport, c.sport, c.tx_seq, c.rx_seq, kTcpAck, data, sendLen);
+  }
+}
+
+static uint32_t formatDiagSnapshot(char *msg, uint32_t cap)
+{
+  uint64_t cnt = 0, frq = 1;
+  __asm__ volatile("mrs %0, cntpct_el0" : "=r"(cnt));
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frq));
+  uint32_t upSec = frq ? static_cast<uint32_t>(cnt / frq) : 0u;
+  const uint32_t txy = (&gR11TouchTelemetry) ? gR11TouchTelemetry.hid_last_xy : 0u;
+  int n = snprintf(msg, cap,
+      "usb t=%us st=%x cfg=%u ev=%u s=%u ce=%u/%u sl=%x "
+      "mx=v%u rxp=%u txp=%u syn=%u conn=%u rst=%u dp=%u err=%u "
+      "dpkt=%u rxb=%u txb=%u se=%u re=%u fl=%x pl=%u cn=%u\n"
+      "swaps=%u/%u touch(st=%x pc=%u irq=%u ev=%u dn=%u up=%u xy=%u,%u)\n"
+      "smp req=%u run=%u cond=%u ipi_s=%llu ipi_r=%llu wd=%d\n",
+      upSec, gUsbTel.state, gUsbTel.configured, gUsbTel.events_total, gUsbTel.setups,
+      gUsbTel.cmd_errors, gUsbTel.stalls, gUsbTel.last_setup_lo,
+      gUsbTel.mux_version, gUsbTel.mux_rx_pkts, gUsbTel.mux_tx_pkts,
+      gUsbTel.mux_syns, gUsbTel.mux_connects, gUsbTel.mux_rsts,
+      gUsbTel.mux_last_dport, gUsbTel.mux_last_err,
+      gUsbTel.mux_data_pkts, gUsbTel.mux_rx_bytes, gUsbTel.mux_tx_bytes,
+      gUsbTel.mux_last_send_err, gUsbTel.mux_last_recv_err,
+      gUsbTel.mux_last_flags, gUsbTel.mux_last_paylen, gUsbTel.mux_last_conn,
+      (&native_legacy_transfer_calls) ? native_legacy_transfer_calls : 0u,
+      (&native_legacy_frame_count) ? native_legacy_frame_count : 0u,
+      (&gR11TouchTelemetry) ? gR11TouchTelemetry.touch_state : 0u,
+      (&gR11TouchTelemetry) ? gR11TouchTelemetry.touch_polls : 0u,
+      (&gR11TouchTelemetry) ? gR11TouchTelemetry.irq_asserts : 0u,
+      (&gR11TouchTelemetry) ? gR11TouchTelemetry.hid_touch_events : 0u,
+      (&gR11TouchTelemetry) ? gR11TouchTelemetry.hid_touch_downs : 0u,
+      (&gR11TouchTelemetry) ? gR11TouchTelemetry.hid_touch_ups : 0u,
+      (txy >> 16u), (txy & 0xffffu),
+      (&armcpu_smp_requested) ? armcpu_smp_requested : 0u,
+      (&armcpu_smp_running) ? armcpu_smp_running : 0u,
+      (&armcpu_smp_conduit) ? armcpu_smp_conduit : 0u,
+      static_cast<unsigned long long>((&armcpu_ipi_sent) ? armcpu_ipi_sent : 0ULL),
+      static_cast<unsigned long long>((&armcpu_ipi_interrupts) ? armcpu_ipi_interrupts : 0ULL),
+      (&sheng_watchdog_policy_status) ? sheng_watchdog_policy_status : -99);
+  if (n < 0) n = 0;
+  if (static_cast<uint32_t>(n) >= cap) n = static_cast<int>(cap) - 1;
+  if (&gR11BatteryTelemetry && static_cast<uint32_t>(n) + 16u < cap) {
+    const volatile struct R11BatteryTelemetry *bt = &gR11BatteryTelemetry;
+    int bn = snprintf(msg + n, cap - static_cast<uint32_t>(n),
+        "bat st=%x ok=%u err=%u id=%04x soc=%u%% mv=%u ma=%d t=%d.%dC "
+        "spmi(st=%x chgr=%u/o%u usb=%u/o%u cs1=%02x ce=%02x urt=%02x uil=%02x) "
+        "on=%u chg=%u ps(m=%x pub=%u upd=%u)\n"
+        "btn p=%x/%02x g5=%x/%02x g8=%x/%02x st=%x ev=%u l=%06x c=%08x/%08x\n",
+        bt->state, bt->i2c_ok, bt->i2c_err, bt->dev_type,
+        bt->soc_pct, bt->voltage_mv, bt->current_ma,
+        bt->temp_c_x10 / 10, (bt->temp_c_x10 < 0 ? -bt->temp_c_x10 : bt->temp_c_x10) % 10,
+        bt->spmi_state, bt->spmi_apid_chgr, bt->spmi_owner_chgr,
+        bt->spmi_apid_usb, bt->spmi_owner_usb,
+        bt->chgr_status1, bt->chgr_enable_cmd, bt->usb_rt_sts, bt->usb_cmd_il,
+        bt->usb_online, bt->is_charging,
+        bt->ps_meta_status, bt->ps_published, bt->ps_updates,
+        bt->btn_apid_pon, bt->btn_raw_pon,
+        bt->btn_apid_g5, bt->btn_raw_g5,
+        bt->btn_apid_g8, bt->btn_raw_g8,
+        bt->btn_state, bt->btn_events,
+        bt->btn_latch, bt->btn_cfg_g5, bt->btn_cfg_g8);
+    if (bn > 0) {
+      n += bn;
+      if (static_cast<uint32_t>(n) >= cap) n = static_cast<int>(cap) - 1;
+    }
+  }
+  return static_cast<uint32_t>(n);
 }
 
 static void muxResetAll()
@@ -511,6 +590,24 @@ static void muxHandleTcp(const uint8_t *tcp, uint32_t len)
       muxSendTcp(dport, sport, 0u, seq + 1u, kTcpRst, nullptr, 0u);
       return;
     }
+    if (dport == kMuxDiagPort) {
+      /* 内置诊断虚拟端口：返回实时遥测快照，收到 'R' 触发重启回 recovery */
+      c->active = true;
+      c->connecting = false;
+      c->is_diag = true;
+      c->so = nullptr;
+      c->sport = sport;
+      c->dport = dport;
+      c->rx_seq = seq + 1u;
+      c->tx_seq = 0u;
+      c->tx_ack = 0u;
+      c->tx_win = win ? win : 65536u;
+      c->connect_ticks = 0u;
+      __atomic_add_fetch(&gUsbTel.mux_connects, 1u, __ATOMIC_RELAXED);
+      muxSendTcp(dport, sport, c->tx_seq, c->rx_seq, kTcpSyn | kTcpAck, nullptr, 0u);
+      c->tx_seq += 1u;
+      return;
+    }
     socket_t so = nullptr;
     errno_t err = sock_socket(PF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, nullptr, &so);
     if (err != 0 || so == nullptr) {
@@ -536,6 +633,7 @@ static void muxHandleTcp(const uint8_t *tcp, uint32_t len)
     }
 
     c->active = true;
+    c->is_diag = false;
     c->so = so;
     c->sport = sport;
     c->dport = dport;
@@ -567,6 +665,92 @@ static void muxHandleTcp(const uint8_t *tcp, uint32_t len)
     if (win > 0u) c->tx_win = win;
   }
 
+  if (payLen > 0u && c->is_diag) {
+    c->rx_seq += payLen;
+    const uint8_t cmd = payload[0];
+    const uint32_t page = (payLen >= 2u && payload[1] >= '0' && payload[1] <= '9')
+        ? static_cast<uint32_t>(payload[1] - '0') : 0u;
+    if (cmd == 'R') {
+      const char rmsg[] = "rebooting\n";
+      muxSendTcp(c->dport, c->sport, c->tx_seq, c->rx_seq, kTcpAck,
+                 reinterpret_cast<const uint8_t *>(rmsg), sizeof(rmsg) - 1u);
+      c->tx_seq += sizeof(rmsg) - 1u;
+      __atomic_store_n(&gRebootRequested, 1u, __ATOMIC_RELEASE);
+    } else if (cmd == 'p') {
+      /* 导出 BootProgress [spawn]（CRASH/REASON/THROW/XPC 及全进程启动/退出计数） */
+      if (page == 0u) {
+        gDiagLogLen = 0u;
+        if (boot_progress_spawn_rows) {
+          gDiagLogLen = static_cast<uint32_t>(boot_progress_spawn_rows(reinterpret_cast<char *>(gDiagBuf), sizeof(gDiagBuf)));
+        }
+      }
+      const uint32_t off = page * 3500u;
+      if (off < gDiagLogLen) {
+        const uint32_t rem = gDiagLogLen - off;
+        const uint32_t n = rem > 3500u ? 3500u : rem;
+        muxDiagSendSlice(*c, gDiagBuf + off, n);
+        c->tx_seq += n;
+      } else {
+        const char endm[] = "<END>\n";
+        muxSendTcp(c->dport, c->sport, c->tx_seq, c->rx_seq, kTcpAck,
+                   reinterpret_cast<const uint8_t *>(endm), sizeof(endm) - 1u);
+        c->tx_seq += sizeof(endm) - 1u;
+      }
+    } else if (cmd == 'l') {
+      /* 导出 64 KiB gLogRing 内核控制台日志（l0=最新 3500B, l1=再往前一页...） */
+      const uint32_t wpos = __atomic_load_n(&gLogWritePos, __ATOMIC_ACQUIRE);
+      const uint32_t total = (wpos > kLogRingSize) ? kLogRingSize : wpos;
+      const uint32_t back = (page + 1u) * 3500u;
+      if (page * 3500u >= total) {
+        const char endm[] = "<END>\n";
+        muxSendTcp(c->dport, c->sport, c->tx_seq, c->rx_seq, kTcpAck,
+                   reinterpret_cast<const uint8_t *>(endm), sizeof(endm) - 1u);
+        c->tx_seq += sizeof(endm) - 1u;
+      } else {
+        const uint32_t n = (back > total) ? (total - page * 3500u) : 3500u;
+        const uint32_t start = wpos - (page * 3500u + n);
+        for (uint32_t i = 0u; i < n; i++) {
+          gDiagBuf[i] = gLogRing[(start + i) & kLogRingMask];
+        }
+        muxDiagSendSlice(*c, gDiagBuf, n);
+        c->tx_seq += n;
+      }
+    } else if (cmd == 't' || cmd == 'm' || cmd == 'a' || cmd == 'b' || cmd == 'f') {
+      const char *target = (cmd == 't') ? "lockdownd" :
+                           (cmd == 'm') ? "mediaserverd" :
+                           (cmd == 'a') ? "assistivetouchd" :
+                           (cmd == 'f') ? "fairplayd.H2" : "backboardd";
+      gDiagLogLen = 0u;
+      if (boot_diag_proc_threads) {
+        gDiagLogLen = static_cast<uint32_t>(boot_diag_proc_threads(target, reinterpret_cast<char *>(gDiagBuf), sizeof(gDiagBuf)));
+      }
+      if (gDiagLogLen == 0u) {
+        const char nm[] = "unavailable\n";
+        muxSendTcp(c->dport, c->sport, c->tx_seq, c->rx_seq, kTcpAck,
+                   reinterpret_cast<const uint8_t *>(nm), sizeof(nm) - 1u);
+        c->tx_seq += sizeof(nm) - 1u;
+      } else {
+        const uint32_t n = (gDiagLogLen > 3500u) ? 3500u : gDiagLogLen;
+        muxDiagSendSlice(*c, gDiagBuf, n);
+        c->tx_seq += n;
+      }
+    } else {
+      char msg[1536];
+      uint32_t mlen = formatDiagSnapshot(msg, sizeof(msg));
+      muxSendTcp(c->dport, c->sport, c->tx_seq, c->rx_seq, kTcpAck,
+                 reinterpret_cast<const uint8_t *>(msg), mlen);
+      c->tx_seq += mlen;
+    }
+    return;
+  }
+
+  if (payLen > 0u) {
+    __atomic_add_fetch(&gUsbTel.mux_data_pkts, 1u, __ATOMIC_RELAXED);
+    __atomic_store_n(&gUsbTel.mux_last_flags, flags, __ATOMIC_RELAXED);
+    __atomic_store_n(&gUsbTel.mux_last_paylen, payLen, __ATOMIC_RELAXED);
+    __atomic_store_n(&gUsbTel.mux_last_conn, c->connecting ? 1u : 0u, __ATOMIC_RELAXED);
+  }
+
   if (payLen > 0u && !c->connecting && c->so != nullptr) {
     uint32_t off = 0u;
     while (off < payLen) {
@@ -579,6 +763,7 @@ static void muxHandleTcp(const uint8_t *tcp, uint32_t len)
       msg.msg_iovlen = 1;
       size_t sent = 0;
       errno_t err = sock_send(c->so, &msg, MSG_DONTWAIT, &sent);
+      __atomic_store_n(&gUsbTel.mux_last_send_err, static_cast<uint32_t>(err), __ATOMIC_RELAXED);
       if (err == EWOULDBLOCK || err == EAGAIN) break;
       if (err != 0 || sent == 0u) {
         __atomic_store_n(&gUsbTel.mux_last_err, static_cast<uint32_t>(err), __ATOMIC_RELAXED);
@@ -626,7 +811,7 @@ static void muxProcessFrame(const uint8_t *frame, uint32_t len)
     gMuxRxSeq = 0u;
     __atomic_store_n(&gUsbTel.mux_version, gMuxVersion, __ATOMIC_RELAXED);
     muxEnqueueRaw(reply, sizeof(reply));
-    IOLog("[wayne-usb] USBMux version handshake v%u\n", useMajor);
+    IOLog("[r11-usb] USBMux version handshake v%u\n", useMajor);
     return;
   }
 
@@ -725,6 +910,7 @@ static void muxPollSockets()
     msg.msg_iovlen = 1;
     size_t got = 0;
     errno_t err = sock_receive(c.so, &msg, MSG_DONTWAIT, &got);
+    __atomic_store_n(&gUsbTel.mux_last_recv_err, static_cast<uint32_t>(err), __ATOMIC_RELAXED);
     if (err == EWOULDBLOCK || err == EAGAIN) continue;
     if (err != 0 || got == 0u) {
       __atomic_add_fetch(&gUsbTel.mux_rsts, 1u, __ATOMIC_RELAXED);
@@ -866,7 +1052,7 @@ static void stallEp0()
 
 static void armCdcBulkOut()
 {
-  if (!gConfigured || gEp1OutActive) return;
+  if (!gConfigured || gUsbMode != 0u || gEp1OutActive) return;
   dcacheFlushInv(gDmaVirt + kCdcRxOff, 512u);
   gEp1OutActive = true;
   startTrb(kEp1Out, kTrbEp1OutOff, kCdcRxOff, 512u,
@@ -876,7 +1062,7 @@ static void armCdcBulkOut()
 
 static void sendCdcBulkIn(const void *data, uint32_t len)
 {
-  if (!gConfigured || gEp1InActive || len == 0u) return;
+  if (!gConfigured || gUsbMode != 0u || gEp1InActive || len == 0u) return;
   if (len > 2048u) len = 2048u;
   memcpy(gDmaVirt + kCdcTxOff, data, len);
   dcacheClean(gDmaVirt + kCdcTxOff, len);
@@ -933,25 +1119,26 @@ static void configureEndpoints()
   const uint32_t spd = rd32(gDwc3, DWC3_DSTS) & 7u;
   const uint32_t bulkMps = (spd == 0u) ? 512u : 64u;
 
-  /* EP1 OUT (phys 2, USB 0x01, CDC Bulk OUT) */
-  (void)dwcDepCmd(kEp1Out, DEPCMD_SETEPCONFIG, (2u << 1) | (bulkMps << 3), (2u << 25) | (1u << 8), 0u);
-  (void)dwcDepCmd(kEp1Out, DEPCMD_SETTRANSFRES, 1u, 0u, 0u);
+  uint32_t epMask = (1u << kEp0Out) | (1u << kEp0In);
+  if (gUsbMode == 0u) {
+    /* EP1 OUT (phys 2, USB 0x01, CDC Bulk OUT) */
+    (void)dwcDepCmd(kEp1Out, DEPCMD_SETEPCONFIG, (2u << 1) | (bulkMps << 3), (2u << 25) | (1u << 8), 0u);
+    (void)dwcDepCmd(kEp1Out, DEPCMD_SETTRANSFRES, 1u, 0u, 0u);
 
-  /* EP1 IN (phys 3, USB 0x81, CDC Bulk IN, FIFO 1) */
-  (void)dwcDepCmd(kEp1In, DEPCMD_SETEPCONFIG, (2u << 1) | (bulkMps << 3) | (1u << 17), (3u << 25) | (1u << 8), 0u);
-  (void)dwcDepCmd(kEp1In, DEPCMD_SETTRANSFRES, 1u, 0u, 0u);
+    /* EP1 IN (phys 3, USB 0x81, CDC Bulk IN, FIFO 1) */
+    (void)dwcDepCmd(kEp1In, DEPCMD_SETEPCONFIG, (2u << 1) | (bulkMps << 3) | (1u << 17), (3u << 25) | (1u << 8), 0u);
+    (void)dwcDepCmd(kEp1In, DEPCMD_SETTRANSFRES, 1u, 0u, 0u);
 
-  /* EP2 IN (phys 5, USB 0x82, CDC Intr IN, FIFO 2, bInterval_m1=8) */
-  (void)dwcDepCmd(kEp2In, DEPCMD_SETEPCONFIG, (3u << 1) | (16u << 3) | (2u << 17), (5u << 25) | (8u << 16) | (1u << 8), 0u);
-  (void)dwcDepCmd(kEp2In, DEPCMD_SETTRANSFRES, 1u, 0u, 0u);
+    /* EP2 IN (phys 5, USB 0x82, CDC Intr IN, FIFO 2, bInterval_m1=8) */
+    (void)dwcDepCmd(kEp2In, DEPCMD_SETEPCONFIG, (3u << 1) | (16u << 3) | (2u << 17), (5u << 25) | (8u << 16) | (1u << 8), 0u);
+    (void)dwcDepCmd(kEp2In, DEPCMD_SETTRANSFRES, 1u, 0u, 0u);
 
-  uint32_t epMask = (1u << kEp0Out) | (1u << kEp0In) | (1u << kEp1Out) | (1u << kEp1In) | (1u << kEp2In);
-  if (gUsbMode != 0u) {
-    /* EP2 OUT (phys 4, USB 0x02, USBMux Bulk OUT) */
+    epMask |= (1u << kEp1Out) | (1u << kEp1In) | (1u << kEp2In);
+  } else {
+    /* Config 3: 仅启用 Apple USBMux 数据端点 (EP 0x02 Bulk OUT / EP 0x83 Bulk IN) */
     (void)dwcDepCmd(kEp2Out, DEPCMD_SETEPCONFIG, (2u << 1) | (bulkMps << 3), (4u << 25) | (1u << 8), 0u);
     (void)dwcDepCmd(kEp2Out, DEPCMD_SETTRANSFRES, 1u, 0u, 0u);
 
-    /* EP3 IN (phys 7, USB 0x83, USBMux Bulk IN, FIFO 3) */
     (void)dwcDepCmd(kEp3In, DEPCMD_SETEPCONFIG, (2u << 1) | (bulkMps << 3) | (3u << 17), (7u << 25) | (1u << 8), 0u);
     (void)dwcDepCmd(kEp3In, DEPCMD_SETTRANSFRES, 1u, 0u, 0u);
 
@@ -960,7 +1147,6 @@ static void configureEndpoints()
 
   wr32(gDwc3, DWC3_DALEPENA, epMask);
   gConfigured = true;
-  __atomic_store_n(&gUsbTel.configured, 1u, __ATOMIC_RELAXED);
   armCdcBulkOut();
   armMuxBulkOut();
 }
@@ -1012,31 +1198,32 @@ static void handleSetup()
         if (gUsbMode != 0u) { memcpy(buf, kAppleDevDesc, sizeof(kAppleDevDesc)); respLen = sizeof(kAppleDevDesc); }
         else                { memcpy(buf, kCdcDevDesc,   sizeof(kCdcDevDesc));   respLen = sizeof(kCdcDevDesc);   }
         handled = true;
-      } else if (dtype == 0x02u) {
+      } else if (dtype == 0x02u || dtype == 0x07u) {
+        const bool wantHS = (dtype == 0x02u) ? (spd == 0u) : (spd != 0u);
         if (gUsbMode != 0u) {
-          memcpy(buf, (spd == 0u) ? kAppleCfgDescHS : kAppleCfgDescFS, sizeof(kAppleCfgDescHS));
-          buf[1] = 0x02u;
-          respLen = sizeof(kAppleCfgDescHS);
-        } else {
-          memcpy(buf, (spd == 0u) ? kCdcCfgDescHS : kCdcCfgDescFS, sizeof(kCdcCfgDescHS));
-          buf[1] = 0x02u;
+          if (didx == 0u) {
+            memcpy(buf, kAppleCfg1Desc, sizeof(kAppleCfg1Desc));
+            respLen = sizeof(kAppleCfg1Desc);
+            handled = true;
+          } else if (didx == 1u) {
+            memcpy(buf, kAppleCfg2Desc, sizeof(kAppleCfg2Desc));
+            respLen = sizeof(kAppleCfg2Desc);
+            handled = true;
+          } else if (didx == 2u) {
+            memcpy(buf, wantHS ? kAppleCfg3DescHS : kAppleCfg3DescFS, sizeof(kAppleCfg3DescHS));
+            respLen = sizeof(kAppleCfg3DescHS);
+            handled = true;
+          }
+          if (handled) buf[1] = dtype;
+        } else if (didx == 0u) {
+          memcpy(buf, wantHS ? kCdcCfgDescHS : kCdcCfgDescFS, sizeof(kCdcCfgDescHS));
+          buf[1] = dtype;
           respLen = sizeof(kCdcCfgDescHS);
+          handled = true;
         }
-        handled = true;
       } else if (dtype == 0x06u) {
         if (gUsbMode != 0u) { memcpy(buf, kAppleDevQualDesc, sizeof(kAppleDevQualDesc)); respLen = sizeof(kAppleDevQualDesc); }
         else                { memcpy(buf, kCdcDevQualDesc,   sizeof(kCdcDevQualDesc));   respLen = sizeof(kCdcDevQualDesc);   }
-        handled = true;
-      } else if (dtype == 0x07u) {
-        if (gUsbMode != 0u) {
-          memcpy(buf, (spd == 0u) ? kAppleCfgDescFS : kAppleCfgDescHS, sizeof(kAppleCfgDescHS));
-          buf[1] = 0x07u;
-          respLen = sizeof(kAppleCfgDescHS);
-        } else {
-          memcpy(buf, (spd == 0u) ? kCdcCfgDescFS : kCdcCfgDescHS, sizeof(kCdcCfgDescHS));
-          buf[1] = 0x07u;
-          respLen = sizeof(kCdcCfgDescHS);
-        }
         handled = true;
       } else if (dtype == 0x03u) {
         if (didx == 0u) {
@@ -1064,18 +1251,20 @@ static void handleSetup()
       break;
     }
     case 0x09u: { /* SET_CONFIGURATION */
-      if ((wValue & 0xffu) == 1u) {
+      gConfigValue = static_cast<uint8_t>(wValue & 0xffu);
+      const uint8_t dataCfg = (gUsbMode != 0u) ? 3u : 1u;
+      if (gConfigValue == dataCfg) {
         configureEndpoints();
       } else {
         stopDataEndpoints();
         gConfigured = false;
-        __atomic_store_n(&gUsbTel.configured, 0u, __ATOMIC_RELAXED);
       }
+      __atomic_store_n(&gUsbTel.configured, gConfigValue, __ATOMIC_RELAXED);
       handled = true;
       break;
     }
     case 0x08u: { /* GET_CONFIGURATION */
-      buf[0] = gConfigured ? 1u : 0u;
+      buf[0] = gConfigValue;
       respLen = 1u; handled = true;
       break;
     }
@@ -1116,8 +1305,8 @@ static void handleSetup()
       __atomic_store_n(&gUsbTel.dtr, gDtr, __ATOMIC_RELAXED);
       if ((gDtr & 1u) && !(prevDtr & 1u)) {
         const char *banner = gUsbMode
-            ? "\r\n[r11-usb] Apple USBMux + CDC-ACM live on OPPO R11 (iOS 16.5 UniXNU). Type 's' for status.\r\n"
-            : "\r\n[r11-usb] CDC-ACM serial live on OPPO R11 (iOS 16.5 UniXNU). Type 's' for status.\r\n";
+            ? "\r\n[r11-usb] Apple USBMux + CDC-ACM live on OPPO R11 (iOS 16.5 UniXNU). Commands: s=status, R=reboot.\r\n"
+            : "\r\n[r11-usb] CDC-ACM serial live on OPPO R11 (iOS 16.5 UniXNU). Commands: s=status, R=reboot.\r\n";
         for (const char *p = banner; *p; ++p) r11_usb_console_putc(*p);
       }
       handled = true;
@@ -1128,6 +1317,21 @@ static void handleSetup()
       break;
     default:
       break;
+    }
+  } else if ((bmReqType & 0x60u) == 0x40u && gUsbMode != 0u) { /* Apple vendor control requests */
+    if (bmReqType == 0xC0u && bRequest == 0x45u) { /* APPLE_VEND_SPECIFIC_GET_MODE */
+      /* 3:3:3:0 表示初始模式（与 usbmuxd get_mode_cb 期望一致） */
+      buf[0] = 3u; buf[1] = 3u; buf[2] = 3u; buf[3] = 0u;
+      respLen = 4u;
+      handled = true;
+    } else if (bmReqType == 0xC0u && bRequest == 0x52u) { /* APPLE_VEND_SPECIFIC_SET_MODE (IN) */
+      /* 返回非零 (1) 表示不切换 NCM/不重新枚举，促使 usbmuxd 在当前模式继续 SET_CONFIGURATION(3) */
+      buf[0] = 1u;
+      respLen = 1u;
+      handled = true;
+    } else if (bmReqType == 0x40u && bRequest == 0x52u) { /* APPLE_VEND_SPECIFIC_SET_MODE (OUT) */
+      /* 不触发模式切换，返回 STALL 让主机回退当前模式 */
+      handled = false;
     }
   }
 
@@ -1222,7 +1426,11 @@ static void handleEpEvent(uint32_t evt)
     if (got > 0u) {
       dcacheFlushInv(gDmaVirt + kCdcRxOff, got);
       const uint8_t ch = gDmaVirt[kCdcRxOff];
-      if (ch == 's' || ch == '?' || ch == '\r' || ch == '\n') {
+      if (ch == 'R') {
+        const char *rmsg = "\r\n[r11-usb] rebooting via PSCI...\r\n";
+        for (const char *p = rmsg; *p; ++p) r11_usb_console_putc(*p);
+        __atomic_store_n(&gRebootRequested, 1u, __ATOMIC_RELEASE);
+      } else if (ch == 's' || ch == '?' || ch == '\r' || ch == '\n') {
         uint64_t cnt = 0, frq = 1;
         __asm__ volatile("mrs %0, cntpct_el0" : "=r"(cnt));
         __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frq));
@@ -1256,6 +1464,30 @@ static void handleEpEvent(uint32_t evt)
         if (n > 0) {
           if (n >= static_cast<int>(sizeof(msg))) n = static_cast<int>(sizeof(msg)) - 1;
           for (int i = 0; i < n; i++) r11_usb_console_putc(msg[i]);
+        }
+        if (&gR11BatteryTelemetry) {
+          const volatile struct R11BatteryTelemetry *bt = &gR11BatteryTelemetry;
+          int bn = snprintf(msg, sizeof(msg),
+              "[r11-bat] st=%x ok=%u err=%u id=%04x soc=%u%% mv=%u ma=%d t=%d.%dC rm=%u fcc=%u flg=%04x "
+              "spmi(st=%x chgr=%u/o%u usb=%u/o%u cs1=%02x ce=%02x urt=%02x uil=%02x) "
+              "on=%u chg=%u ps(m=%x pub=%u upd=%u) btn(p=%x/%02x g5=%x/%02x g8=%x/%02x st=%x ev=%u)\r\n",
+              bt->state, bt->i2c_ok, bt->i2c_err, bt->dev_type,
+              bt->soc_pct, bt->voltage_mv, bt->current_ma,
+              bt->temp_c_x10 / 10, (bt->temp_c_x10 < 0 ? -bt->temp_c_x10 : bt->temp_c_x10) % 10,
+              bt->rm_mah, bt->fcc_mah, bt->bq_flags,
+              bt->spmi_state, bt->spmi_apid_chgr, bt->spmi_owner_chgr,
+              bt->spmi_apid_usb, bt->spmi_owner_usb,
+              bt->chgr_status1, bt->chgr_enable_cmd, bt->usb_rt_sts, bt->usb_cmd_il,
+              bt->usb_online, bt->is_charging,
+              bt->ps_meta_status, bt->ps_published, bt->ps_updates,
+              bt->btn_apid_pon, bt->btn_raw_pon,
+              bt->btn_apid_g5, bt->btn_raw_g5,
+              bt->btn_apid_g8, bt->btn_raw_g8,
+              bt->btn_state, bt->btn_events);
+          if (bn > 0) {
+            if (bn >= static_cast<int>(sizeof(msg))) bn = static_cast<int>(sizeof(msg)) - 1;
+            for (int i = 0; i < bn; i++) r11_usb_console_putc(msg[i]);
+          }
         }
       }
     }
@@ -1302,13 +1534,13 @@ static void handleDevEvent(uint32_t evt)
   if (evtype == 0u) { /* Disconnect */
     __atomic_add_fetch(&gUsbTel.disconnects, 1u, __ATOMIC_RELAXED);
     stopDataEndpoints();
-    gConfigured = false; gDtr = 0u;
+    gConfigured = false; gConfigValue = 0u; gDtr = 0u;
     __atomic_store_n(&gUsbTel.configured, 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&gUsbTel.dtr, 0u, __ATOMIC_RELAXED);
   } else if (evtype == 1u) { /* USB Reset */
     __atomic_add_fetch(&gUsbTel.resets, 1u, __ATOMIC_RELAXED);
     stopDataEndpoints();
-    gConfigured = false; gDtr = 0u;
+    gConfigured = false; gConfigValue = 0u; gDtr = 0u;
     __atomic_store_n(&gUsbTel.configured, 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&gUsbTel.dtr, 0u, __ATOMIC_RELAXED);
     uint32_t dcfg = rd32(gDwc3, DWC3_DCFG) & ~(0x7fu << 3);
@@ -1356,7 +1588,7 @@ static void pumpEvents()
 
 static void drainLogToUsb()
 {
-  if (!gConfigured || gEp1InActive) return;
+  if (!gConfigured || gUsbMode != 0u || gEp1InActive) return;
   uint32_t wpos = __atomic_load_n(&gLogWritePos, __ATOMIC_ACQUIRE);
   uint32_t rpos = gLogReadPos;
   if (wpos == rpos) return;
@@ -1531,6 +1763,20 @@ static void usbWorkerMain(void *param, wait_result_t wr)
     if ((++hbTick % 250u) == 0u) {
       __atomic_store_n(&gUsbTel.dsts, rd32(gDwc3, DWC3_DSTS), __ATOMIC_RELAXED);
     }
+    if (__atomic_load_n(&gRebootRequested, __ATOMIC_ACQUIRE) != 0u) {
+      // 先将重启提示排空发送给主机，再调用 PSCI 重启回 recovery
+      for (uint32_t i = 0; i < 10u; i++) {
+        pumpEvents();
+        drainMuxTx();
+        drainLogToUsb();
+        IOSleep(10u);
+      }
+      if (boot_reset_bootloader) {
+        char text[48];
+        (void)boot_reset_bootloader(text, sizeof(text));
+      }
+      __atomic_store_n(&gRebootRequested, 0u, __ATOMIC_RELEASE);
+    }
     IOSleep(2u);
   }
 
@@ -1562,9 +1808,9 @@ r11_usb_start(void)
   (void)PE_parse_boot_argn("r11-usb", &usbEn, sizeof(usbEn));
   if (usbEn == 0u) return;
 
-  // 默认使用 0x0525:0xA4A7 独立 CDC-ACM 串口（避开 macOS 对 0x05AC:0x12AB 的
-  // kCDCDoNotMatchThisDevice 与 Preferred Configuration = 3 限制）
-  gUsbMode = 0u;
+  // 默认启用 Apple iPad USBMux 模式（0x05AC:0x12AB，3 配置 bConfigurationValue=3）
+  // 如需调试串口，可通过 boot-arg r11-usb-mode=0 切回独立 CDC-ACM (0x0525:0xA4A7)
+  gUsbMode = 1u;
   (void)PE_parse_boot_argn("r11-usb-mode", &gUsbMode, sizeof(gUsbMode));
 
   thread_t th = THREAD_NULL;

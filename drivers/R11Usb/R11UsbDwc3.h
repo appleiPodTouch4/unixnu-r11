@@ -61,6 +61,12 @@ struct R11UsbTelemetry {
   uint32_t mux_tx_bytes;
   uint32_t mux_last_dport;
   uint32_t mux_last_err;
+  uint32_t mux_data_pkts;
+  uint32_t mux_last_send_err;
+  uint32_t mux_last_recv_err;
+  uint32_t mux_last_flags;
+  uint32_t mux_last_paylen;
+  uint32_t mux_last_conn;
 };
 
 #ifdef __cplusplus

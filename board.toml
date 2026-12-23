@@ -53,6 +53,7 @@ archives = [
   "build-r11-legacy-display.py",
   "build-r11-touch.py",
   "build-r11-usb.py",
+  "build-r11-battery.py",
 ]
 
 [device_tree]

@@ -227,3 +227,170 @@ void boot_progress_exit_reason(int pid,unsigned signal,char *out,unsigned long c
  }
  __atomic_store_n(&reason_busy,0,__ATOMIC_RELEASE);
 }
+
+// ---------------------------------------------------------------- 远程线程状态诊断（供 USBMux 端口 62099 调用）
+extern void proc_iterate(unsigned int flags, int (*callout)(void *, void *), void *arg,
+                         int (*filterfn)(void *, void *), void *filterarg);
+extern void *proc_task(struct proc *p);
+extern void  proc_name(int pid, char *buf, int size);
+
+struct diag_thread_ctx {
+  const char *target;
+  char *out;
+  unsigned long cap;
+  unsigned long at;
+  unsigned matched;
+};
+
+static int diag_proc_callout(void *vp, void *arg) {
+  struct diag_thread_ctx *ctx = (struct diag_thread_ctx *)arg;
+  if (ctx->at + 128 >= ctx->cap) return 0;
+  int pid = proc_pid((struct proc *)vp);
+  char name[64];
+  name[0] = 0;
+  proc_name(pid, name, (int)sizeof(name));
+  if (strcmp(name, ctx->target) != 0) return 0;
+
+  task_t t = (task_t)proc_task((struct proc *)vp);
+  if (!t || !t->active) return 0;
+  ctx->matched++;
+  uint64_t slide = t->task_shared_region_slide;
+  int w = snprintf(ctx->out + ctx->at, ctx->cap - ctx->at,
+      "PROC %s pid=%d slide=0x%llx thr=%d\n",
+      name, pid, (unsigned long long)slide, t->thread_count);
+  if (w > 0) ctx->at += (unsigned long)w;
+  if (ctx->at >= ctx->cap) { ctx->at = ctx->cap - 1; return 0; }
+
+  struct {
+    uint64_t tid, pc, lr, sp, fp, x16, x0, x1, x2, x3, we, cont, msg_addr, rname, opt;
+    unsigned state;
+    uint64_t kbt[8];
+    unsigned kbt_n;
+  } thr[12];
+  unsigned nthr = 0;
+
+  task_lock(t);
+  thread_t th = THREAD_NULL;
+  queue_iterate(&t->threads, th, thread_t, task_threads) {
+    if (nthr >= 12) break;
+    memset(&thr[nthr], 0, sizeof(thr[nthr]));
+    thr[nthr].tid   = (uint64_t)th->thread_id;
+    thr[nthr].state = (unsigned)th->state;
+    thr[nthr].we    = (uint64_t)(uintptr_t)th->wait_event;
+    thr[nthr].cont  = (uint64_t)(uintptr_t)th->continuation;
+    thr[nthr].msg_addr = (uint64_t)th->saved.receive.msg_addr;
+    thr[nthr].rname = (uint64_t)th->saved.receive.receiver_name;
+    thr[nthr].opt   = (uint64_t)th->saved.receive.option;
+    arm_saved_state_t *st = find_user_regs(th);
+    if (st && is_saved_state64(st)) {
+      thr[nthr].pc  = (uint64_t)get_saved_state_pc(st);
+      thr[nthr].lr  = (uint64_t)get_saved_state_lr(st);
+      thr[nthr].sp  = (uint64_t)get_saved_state_sp(st);
+      thr[nthr].fp  = (uint64_t)get_saved_state_fp(st);
+      thr[nthr].x16 = (uint64_t)get_saved_state_reg(st, 16);
+      thr[nthr].x0  = (uint64_t)get_saved_state_reg(st, 0);
+      thr[nthr].x1  = (uint64_t)get_saved_state_reg(st, 1);
+      thr[nthr].x2  = (uint64_t)get_saved_state_reg(st, 2);
+      thr[nthr].x3  = (uint64_t)get_saved_state_reg(st, 3);
+    }
+    if (!th->continuation && th->kernel_stack && th->machine.kstackptr &&
+        th->machine.kstackptr >= th->kernel_stack &&
+        th->machine.kstackptr + sizeof(arm_kernel_context_t) <= th->kernel_stack + 16384) {
+      arm_kernel_context_t *kc = (arm_kernel_context_t *)th->machine.kstackptr;
+      uint64_t kfp = kc->ss.fp;
+      thr[nthr].kbt[thr[nthr].kbt_n++] = kc->ss.lr;
+      for (unsigned d = 0; d < 7 && thr[nthr].kbt_n < 8; d++) {
+        if (kfp < (uint64_t)th->kernel_stack || kfp + 16 > (uint64_t)th->kernel_stack + 16384 || (kfp & 7)) break;
+        const uint64_t *pair = (const uint64_t *)(uintptr_t)kfp;
+        thr[nthr].kbt[thr[nthr].kbt_n++] = pair[1];
+        if (pair[0] <= kfp) break;
+        kfp = pair[0];
+      }
+    }
+    nthr++;
+  }
+  vm_map_t map = t->map;
+  if (map) vm_map_reference(map);
+  task_unlock(t);
+
+  for (unsigned i = 0; i < nthr && ctx->at + 180 < ctx->cap; i++) {
+    int tw = snprintf(ctx->out + ctx->at, ctx->cap - ctx->at,
+        "  tid=%llu st=%x we=%llx cont=%llx pc=%llx lr=%llx sp=%llx x16=%llx fp=%llx\n",
+        (unsigned long long)thr[i].tid, thr[i].state,
+        (unsigned long long)thr[i].we, (unsigned long long)thr[i].cont,
+        (unsigned long long)thr[i].pc, (unsigned long long)thr[i].lr,
+        (unsigned long long)thr[i].sp, (unsigned long long)thr[i].x16,
+        (unsigned long long)thr[i].fp);
+    if (tw > 0) ctx->at += (unsigned long)tw;
+    if (thr[i].kbt_n && ctx->at + 160 < ctx->cap) {
+      int kw = snprintf(ctx->out + ctx->at, ctx->cap - ctx->at, "    kbt=");
+      if (kw > 0) ctx->at += (unsigned long)kw;
+      for (unsigned d = 0; d < thr[i].kbt_n && ctx->at + 20 < ctx->cap; d++) {
+        kw = snprintf(ctx->out + ctx->at, ctx->cap - ctx->at, "%s%llx", d ? " " : "", (unsigned long long)thr[i].kbt[d]);
+        if (kw > 0) ctx->at += (unsigned long)kw;
+      }
+      if (ctx->at + 2 < ctx->cap) { ctx->out[ctx->at++] = '\n'; ctx->out[ctx->at] = 0; }
+    }
+    /* 在释放 task_lock 后安全读取前 2 条线程的用户态栈帧与 mach_msg 头 */
+    if (map && i < 2 && ctx->at + 260 < ctx->cap) {
+      uint64_t ufp = thr[i].fp;
+      int uw = snprintf(ctx->out + ctx->at, ctx->cap - ctx->at,
+          "    opt=%llx rn=%llx msg=%llx ubt=",
+          (unsigned long long)thr[i].opt,
+          (unsigned long long)thr[i].rname,
+          (unsigned long long)thr[i].msg_addr);
+      if (uw > 0) ctx->at += (unsigned long)uw;
+      for (unsigned d = 0; d < 10 && ufp && !(ufp & 15) && ctx->at + 20 < ctx->cap; d++) {
+        uint64_t pair[2] = {0, 0};
+        if (vm_map_read_user(map, (vm_map_offset_t)ufp, pair, sizeof(pair)) != KERN_SUCCESS) break;
+        uint64_t ret = pair[1];
+        uint64_t norm = (ret > slide + 0x180000000ULL) ? (ret - slide) : ret;
+        uw = snprintf(ctx->out + ctx->at, ctx->cap - ctx->at, "%s%llx", d ? " " : "", (unsigned long long)norm);
+        if (uw > 0) ctx->at += (unsigned long)uw;
+        if (pair[0] <= ufp || pair[0] - ufp > 1048576) break;
+        ufp = pair[0];
+      }
+      if (ctx->at + 2 < ctx->cap) { ctx->out[ctx->at++] = '\n'; ctx->out[ctx->at] = 0; }
+      if (thr[i].x16 == 0xffffffffffffffd1ULL && ctx->at + 400 < ctx->cap) {
+        int xw = snprintf(ctx->out + ctx->at, ctx->cap - ctx->at,
+            "    x0=%llx x1=%llx x2=%llx x3=%llx\n",
+            (unsigned long long)thr[i].x0, (unsigned long long)thr[i].x1,
+            (unsigned long long)thr[i].x2, (unsigned long long)thr[i].x3);
+        if (xw > 0) ctx->at += (unsigned long)xw;
+        uint64_t addrs[2] = { thr[i].x0, thr[i].msg_addr };
+        for (unsigned ai = 0; ai < 2 && ctx->at + 260 < ctx->cap; ai++) {
+          uint64_t a = addrs[ai];
+          if (!a || (ai == 1 && a == addrs[0])) continue;
+          uint8_t mbuf[320];
+          memset(mbuf, 0, sizeof(mbuf));
+          if (vm_map_read_user(map, (vm_map_offset_t)a, mbuf, sizeof(mbuf)) == KERN_SUCCESS) {
+            uint32_t *mh = (uint32_t *)mbuf;
+            int mw = snprintf(ctx->out + ctx->at, ctx->cap - ctx->at,
+                "    mh[%u] bits=%x sz=%u rem=%x loc=%x id=%d str=",
+                ai, mh[0], mh[1], mh[2], mh[3], (int)mh[5]);
+            if (mw > 0) ctx->at += (unsigned long)mw;
+            for (unsigned j = 24; j < sizeof(mbuf) && ctx->at + 4 < ctx->cap; j++) {
+              unsigned char ch = mbuf[j];
+              ctx->out[ctx->at++] = (ch >= 32 && ch < 127) ? (char)ch : '.';
+            }
+            ctx->out[ctx->at++] = '\n';
+            ctx->out[ctx->at] = 0;
+          }
+        }
+      }
+    }
+  }
+  if (map) vm_map_deallocate(map);
+  return 0; /* PROC_RETURNED */
+}
+
+extern unsigned long boot_diag_proc_threads(const char *target, char *out, unsigned long cap) {
+  if (!target || !out || cap < 64) return 0;
+  struct diag_thread_ctx ctx = { target, out, cap, 0, 0 };
+  proc_iterate(1u /* PROC_ALLPROCLIST */, diag_proc_callout, &ctx, NULL, NULL);
+  if (!ctx.matched && ctx.at + 48 < ctx.cap) {
+    int w = snprintf(ctx.out + ctx.at, ctx.cap - ctx.at, "NOTFOUND %s\n", target);
+    if (w > 0) ctx.at += (unsigned long)w;
+  }
+  return ctx.at;
+}

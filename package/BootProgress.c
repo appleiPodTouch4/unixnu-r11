@@ -504,8 +504,22 @@ struct BootR11UsbTelemetry {
   uint32_t ep0_phase, cmd_errors, stalls, set_line_coding_cnt, set_ctrl_line_cnt;
   uint32_t setup_hist_lo[8], setup_hist_hi[8], evt_hist[8];
   uint32_t mux_version, mux_rx_pkts, mux_tx_pkts, mux_syns, mux_connects, mux_rsts, mux_rx_bytes, mux_tx_bytes, mux_last_dport, mux_last_err;
+  uint32_t mux_data_pkts, mux_last_send_err, mux_last_recv_err, mux_last_flags, mux_last_paylen, mux_last_conn;
 };
 extern volatile struct BootR11UsbTelemetry gR11UsbTelemetry __attribute__((weak_import));
+struct BootR11BatteryTelemetry {
+  uint32_t state, i2c_ok, i2c_err, dev_type, soc_pct, voltage_mv;
+  int32_t  current_ma, temp_c_x10;
+  uint32_t rm_mah, fcc_mah, bq_flags;
+  uint32_t spmi_state, spmi_apid_chgr, spmi_apid_usb, spmi_owner_chgr, spmi_owner_usb;
+  uint32_t chgr_status1, chgr_enable_cmd, usb_rt_sts, usb_cmd_il;
+  uint32_t usb_online, is_charging, ps_meta_status, ps_published, ps_updates;
+  uint32_t btn_apid_pon, btn_apid_g5, btn_apid_g8;
+  uint32_t btn_raw_pon, btn_raw_g5, btn_raw_g8;
+  uint32_t btn_state, btn_events;
+  uint32_t btn_cfg_g5, btn_cfg_g8, btn_latch;
+};
+extern volatile struct BootR11BatteryTelemetry gR11BatteryTelemetry __attribute__((weak_import));
 extern volatile uint32_t native_legacy_guard_slot __attribute__((weak_import));
 extern volatile uint32_t native_legacy_prepare_calls __attribute__((weak_import));
 extern volatile uint32_t native_legacy_prepare_reason __attribute__((weak_import));
@@ -2203,10 +2217,34 @@ static void crash_banner(unsigned now) {
   }
   if(&gR11UsbTelemetry) {
     const volatile struct BootR11UsbTelemetry *ut=&gR11UsbTelemetry;
-    snprintf(rows[n++],120,"USB2  st=%x id=%x cfg=%u dtr=%u ev=%u r=%u s=%u tx=%u rx=%u ce=%u/%u sl=%x",
-      ut->state,ut->gsnpsid,ut->configured,ut->dtr,ut->events_total,
-      ut->resets,ut->setups,ut->tx_bytes,ut->rx_bytes,
-      ut->cmd_errors,ut->stalls,ut->last_setup_lo);
+    uint32_t sc=ut->setups;
+    snprintf(rows[n++],120,"USB2  st=%x cfg=%u ev=%u s=%u ce=%u/%u sl=%x mx=v%u/%u/%u sy=%u/%u/%u dp=%u/%u",
+      ut->state,ut->configured,ut->events_total,sc,
+      ut->cmd_errors,ut->stalls,ut->last_setup_lo,
+      ut->mux_version,ut->mux_rx_pkts,ut->mux_tx_pkts,
+      ut->mux_syns,ut->mux_connects,ut->mux_rsts,
+      ut->mux_last_dport,ut->mux_last_err);
+    if(sc) {
+      uint32_t i0=(sc-1u)&7u,i1=(sc-2u)&7u,i2=(sc-3u)&7u,i3=(sc-4u)&7u;
+      snprintf(rows[n++],120,"USBS  %08x/%08x %08x/%08x %08x/%08x %08x/%08x",
+        ut->setup_hist_lo[i0],ut->setup_hist_hi[i0],
+        ut->setup_hist_lo[i1],ut->setup_hist_hi[i1],
+        ut->setup_hist_lo[i2],ut->setup_hist_hi[i2],
+        ut->setup_hist_lo[i3],ut->setup_hist_hi[i3]);
+    }
+    snprintf(rows[n++],120,"USBM  dp=%u rb=%u tb=%u se=%u re=%u fl=%x pl=%u cn=%u",
+      ut->mux_data_pkts,ut->mux_rx_bytes,ut->mux_tx_bytes,
+      ut->mux_last_send_err,ut->mux_last_recv_err,
+      ut->mux_last_flags,ut->mux_last_paylen,ut->mux_last_conn);
+  }
+  if(&gR11BatteryTelemetry) {
+    const volatile struct BootR11BatteryTelemetry *bt=&gR11BatteryTelemetry;
+    snprintf(rows[n++],120,"BTN   p=%x/%02x g5=%x/%02x g8=%x/%02x st=%x ev=%u l=%06x c=%08x/%08x",
+      bt->btn_apid_pon,bt->btn_raw_pon,
+      bt->btn_apid_g5,bt->btn_raw_g5,
+      bt->btn_apid_g8,bt->btn_raw_g8,
+      bt->btn_state,bt->btn_events,
+      bt->btn_latch,bt->btn_cfg_g5,bt->btn_cfg_g8);
   }
   // GPU CPU-cache maintenance (all passes: submissions, completions, allocations) since the last paint and in total, per submission,
   // the longest single pass and how much memory user BOs hold write-combined.
