@@ -234,16 +234,16 @@ diff --git a/bsd/dev/qcom_emmc.c b/bsd/dev/qcom_emmc.c
  }
 +
 +/*
-+ * R11 persistent Data write path (bounded strictly to userdata + 8 GiB .. 8.5 GiB + 16 sectors).
++ * R11 persistent Data write path (bounded strictly to userdata + 8 GiB .. 8 GiB + 45.02 GiB + 16 sectors).
 + * Userdata starts at 512-byte LBA 10944512 (0xa70000); OS ends before +0x14fa00000 and
 + * SystemOS ends at +0x1f2200000 (7.78 GiB).
-+ *   [0xa70000 + 0x1000000, +0x100000) : 512 MiB persistent APFS Data volume (8 GiB .. 8.5 GiB)
-+ *   [0xa70000 + 0x1100000, +0x10)     : 16-sector scratch write-persistence qualification region
++ *   [0xa70000 + 0x1000000, +0x5a0b7d8) : 45.02 GiB (48.34 GB) persistent APFS Data volume
++ *   [0xa70000 + 0x6a0b7d8, +0x10)      : 16-sector scratch write-persistence qualification region
 + */
 +#define R11_UD_START_LBA      10944512ull
 +#define R11_DATA_START_LBA    (R11_UD_START_LBA + 0x1000000ull)
-+#define R11_DATA_SECTORS      0x100000ull
-+#define R11_SCRATCH_START_LBA (R11_UD_START_LBA + 0x1100000ull)
++#define R11_DATA_SECTORS      0x5a0b7d8ull
++#define R11_SCRATCH_START_LBA (R11_DATA_START_LBA + R11_DATA_SECTORS)
 +#define R11_SCRATCH_SECTORS   16ull
 +#define R11_R1_ERRORS         0xfdf90080u
 +
@@ -867,7 +867,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 -			strlcpy(native_owner_data_device_path, device_path, sizeof(native_owner_data_device_path));
 -			if (vol_dev != NODEV) device = vol_dev;
 +		if (persist_en && qcom_emmc_persist_self_test() == 0 && r11_rw_ok > 0u) {
-+			if (r11_publish_emmc_data(10944512ull + 0x1000000ull, 0x100000ull,
++			if (r11_publish_emmc_data(10944512ull + 0x1000000ull, 0x5a0b7d8ull,
 +			    vol_path, sizeof(vol_path), &vol_dev) && vol_path[0]) {
 +				strlcpy(device_path, vol_path, sizeof(device_path));
 +				strlcpy(native_owner_data_device_path, device_path, sizeof(native_owner_data_device_path));

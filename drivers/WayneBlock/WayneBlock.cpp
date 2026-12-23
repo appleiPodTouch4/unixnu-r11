@@ -2041,7 +2041,7 @@ extern "C" int r11_publish_emmc_data (uint64_t lba, uint64_t sectors,
                                        char *outPath, unsigned cap, dev_t *outDev)
 {
   const uint64_t kExpectedLba = 10944512ull + 0x1000000ull;
-  const uint64_t kExpectedSectors = 0x100000ull;
+  const uint64_t kExpectedSectors = 0x5a0b7d8ull;
   if (r11_rw_ok == 0u || lba != kExpectedLba || sectors != kExpectedSectors ||
       !outPath || cap < 16u) {
     snprintf (r11_vol_info, sizeof (r11_vol_info), "pm:badarg");
