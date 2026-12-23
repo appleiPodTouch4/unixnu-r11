@@ -133,6 +133,8 @@ dram_size = "0xFE4C0000"      # must equal the /memory reg in dts/r11.dts
 text_fixups = [
   "backboardd,1d840,1f2003d5e0857058,26000014e0857058",
   "backboardd,7f904,1f2003d580963f58,8500001480963f58",
+  # lockdownd: CFPreferencesSynchronize(com.apple.mobile.ldpair) 返回 false 会导致 store_pair_record 回滚删除配对记录
+  "lockdownd,1970c,2001003400008052,1f2003d500008052",
 ]
 kernel_args = [
   # "r11-skip-match=1",   # diagnostic only: skipping IOKit matching stalls the boot earlier (vm_set_redirections)
@@ -609,6 +611,7 @@ kernel_args = [
 "effective-production-status-ap" = 0
 "certificate-security-mode" = 1
 "effective-security-mode-sep" = 1
+"board-id" = 6
 
 [adt.chosen.string]
 "crypto-hash-method" = "sha2-384"
@@ -632,6 +635,16 @@ kernel_args = [
 
 [adt.manifest_properties.bytes]
 "BNCH" = "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+
+[adt.buttons.string]
+compatible = "buttons"
+device_type = "buttons"
+
+[adt.buttons.strings]
+button-names = ["hold", "voldown", "volup"]
+
+[adt.buttons.u32]
+home-button-type = 2
 
 [payload.adt]
 # Platform identity is spoofed to the OS profile reference machine (iPhone X /

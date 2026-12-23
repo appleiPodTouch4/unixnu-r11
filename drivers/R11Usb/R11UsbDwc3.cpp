@@ -47,6 +47,12 @@ extern int boot_reset_bootloader(char *, unsigned) __attribute__((weak_import));
 extern size_t boot_progress_spawn_rows(char *out, size_t cap) __attribute__((weak_import));
 extern unsigned long boot_diag_proc_threads(const char *target, char *out, unsigned long cap) __attribute__((weak_import));
 extern volatile int sheng_watchdog_policy_status __attribute__((weak_import));
+extern volatile uint32_t native_keyevents_stage __attribute__((weak_import));
+extern volatile uint32_t native_aks_opens __attribute__((weak_import));
+extern volatile uint32_t native_aks_calls __attribute__((weak_import));
+extern size_t r11_aks_diag(char *out, size_t cap) __attribute__((weak_import));
+extern size_t r11_read_file_tail(const char *path, uint32_t page, char *out, size_t cap) __attribute__((weak_import));
+extern size_t r11_stat_paths(char *out, size_t cap) __attribute__((weak_import));
 }
 
 namespace {
@@ -473,6 +479,7 @@ static uint32_t formatDiagSnapshot(char *msg, uint32_t cap)
       "mx=v%u rxp=%u txp=%u syn=%u conn=%u rst=%u dp=%u err=%u "
       "dpkt=%u rxb=%u txb=%u se=%u re=%u fl=%x pl=%u cn=%u\n"
       "swaps=%u/%u touch(st=%x pc=%u irq=%u ev=%u dn=%u up=%u xy=%u,%u)\n"
+      "hidbtn op=%u ev=%u aks=%u/%u/%u\n"
       "smp req=%u run=%u cond=%u ipi_s=%llu ipi_r=%llu wd=%d\n",
       upSec, gUsbTel.state, gUsbTel.configured, gUsbTel.events_total, gUsbTel.setups,
       gUsbTel.cmd_errors, gUsbTel.stalls, gUsbTel.last_setup_lo,
@@ -491,6 +498,11 @@ static uint32_t formatDiagSnapshot(char *msg, uint32_t cap)
       (&gR11TouchTelemetry) ? gR11TouchTelemetry.hid_touch_downs : 0u,
       (&gR11TouchTelemetry) ? gR11TouchTelemetry.hid_touch_ups : 0u,
       (txy >> 16u), (txy & 0xffffu),
+      (&gR11TouchTelemetry) ? gR11TouchTelemetry.hid_btn_opens : 0u,
+      (&gR11TouchTelemetry) ? gR11TouchTelemetry.hid_btn_events : 0u,
+      (&native_keyevents_stage) ? native_keyevents_stage : 0u,
+      (&native_aks_opens) ? native_aks_opens : 0u,
+      (&native_aks_calls) ? native_aks_calls : 0u,
       (&armcpu_smp_requested) ? armcpu_smp_requested : 0u,
       (&armcpu_smp_running) ? armcpu_smp_running : 0u,
       (&armcpu_smp_conduit) ? armcpu_smp_conduit : 0u,
@@ -715,11 +727,61 @@ static void muxHandleTcp(const uint8_t *tcp, uint32_t len)
         muxDiagSendSlice(*c, gDiagBuf, n);
         c->tx_seq += n;
       }
-    } else if (cmd == 't' || cmd == 'm' || cmd == 'a' || cmd == 'b' || cmd == 'f') {
+    } else if (cmd == 'd') {
+      gDiagLogLen = 0u;
+      if (r11_stat_paths) {
+        gDiagLogLen = static_cast<uint32_t>(r11_stat_paths(reinterpret_cast<char *>(gDiagBuf), sizeof(gDiagBuf)));
+      }
+      if (gDiagLogLen == 0u) {
+        const char nm[] = "unavailable\n";
+        muxSendTcp(c->dport, c->sport, c->tx_seq, c->rx_seq, kTcpAck,
+                   reinterpret_cast<const uint8_t *>(nm), sizeof(nm) - 1u);
+        c->tx_seq += sizeof(nm) - 1u;
+      } else {
+        const uint32_t n = (gDiagLogLen > 3500u) ? 3500u : gDiagLogLen;
+        muxDiagSendSlice(*c, gDiagBuf, n);
+        c->tx_seq += n;
+      }
+    } else if (cmd == 'L' || cmd == 'K' || cmd == 'P') {
+      const char *path = (cmd == 'L') ? "/private/var/logs/lockdownd.log" :
+                         (cmd == 'K') ? "/private/var/logs/keybagd.log.0" :
+                                        "/private/var/root/Library/Lockdown/data_ark.plist";
+      gDiagLogLen = 0u;
+      if (r11_read_file_tail) {
+        gDiagLogLen = static_cast<uint32_t>(r11_read_file_tail(path, page, reinterpret_cast<char *>(gDiagBuf), sizeof(gDiagBuf)));
+      }
+      if (gDiagLogLen == 0u) {
+        const char nm[] = "unavailable\n";
+        muxSendTcp(c->dport, c->sport, c->tx_seq, c->rx_seq, kTcpAck,
+                   reinterpret_cast<const uint8_t *>(nm), sizeof(nm) - 1u);
+        c->tx_seq += sizeof(nm) - 1u;
+      } else {
+        const uint32_t n = (gDiagLogLen > 3500u) ? 3500u : gDiagLogLen;
+        muxDiagSendSlice(*c, gDiagBuf, n);
+        c->tx_seq += n;
+      }
+    } else if (cmd == 'k') {
+      /* 导出 AppleKeyStore selector 调用次数与返回码 */
+      gDiagLogLen = 0u;
+      if (r11_aks_diag) {
+        gDiagLogLen = static_cast<uint32_t>(r11_aks_diag(reinterpret_cast<char *>(gDiagBuf), sizeof(gDiagBuf)));
+      }
+      if (gDiagLogLen == 0u) {
+        const char nm[] = "unavailable\n";
+        muxSendTcp(c->dport, c->sport, c->tx_seq, c->rx_seq, kTcpAck,
+                   reinterpret_cast<const uint8_t *>(nm), sizeof(nm) - 1u);
+        c->tx_seq += sizeof(nm) - 1u;
+      } else {
+        const uint32_t n = (gDiagLogLen > 3500u) ? 3500u : gDiagLogLen;
+        muxDiagSendSlice(*c, gDiagBuf, n);
+        c->tx_seq += n;
+      }
+    } else if (cmd == 't' || cmd == 'm' || cmd == 'a' || cmd == 'b' || cmd == 'f' || cmd == 'S') {
       const char *target = (cmd == 't') ? "lockdownd" :
                            (cmd == 'm') ? "mediaserverd" :
                            (cmd == 'a') ? "assistivetouchd" :
-                           (cmd == 'f') ? "fairplayd.H2" : "backboardd";
+                           (cmd == 'f') ? "fairplayd.H2" :
+                           (cmd == 'S') ? "SpringBoard" : "backboardd";
       gDiagLogLen = 0u;
       if (boot_diag_proc_threads) {
         gDiagLogLen = static_cast<uint32_t>(boot_diag_proc_threads(target, reinterpret_cast<char *>(gDiagBuf), sizeof(gDiagBuf)));

@@ -206,3 +206,96 @@ int boot_diag_stream(boot_diag_emit_t emit, void *arg) {
   IOFreeData(chunk, DiagChunk);
   return rc;
 }
+
+/* 只读读取设备端日志文件末尾切片（供 62099 诊断口 L/K/P 使用） */
+size_t r11_read_file_tail(const char *path, uint32_t page, char *out, size_t cap) {
+  if (!path || !out || cap < 64) return 0;
+  vfs_context_t ctx = vfs_context_kernel();
+  vnode_t vp = NULLVP;
+  int error = vnode_open(path, FREAD, 0, 0, &vp, ctx);
+  if (error || !vp) {
+    int n = snprintf(out, cap, "open %s err=%d\n", path, error);
+    return n > 0 ? (size_t)n : 0;
+  }
+  struct vnode_attr va;
+  VATTR_INIT(&va);
+  VATTR_WANTED(&va, va_data_size);
+  error = vnode_getattr(vp, &va, ctx);
+  if (error) {
+    vnode_close(vp, FREAD, ctx);
+    int n = snprintf(out, cap, "getattr %s err=%d\n", path, error);
+    return n > 0 ? (size_t)n : 0;
+  }
+  uint64_t fsize = va.va_data_size;
+  uint64_t chunk = 3500ull;
+  if (chunk > cap - 1) chunk = cap - 1;
+  uint64_t end = (page * chunk < fsize) ? (fsize - page * chunk) : 0ull;
+  if (end == 0ull) {
+    vnode_close(vp, FREAD, ctx);
+    int n = snprintf(out, cap, "<END size=%llu>\n", (unsigned long long)fsize);
+    return n > 0 ? (size_t)n : 0;
+  }
+  uint64_t off = (end > chunk) ? (end - chunk) : 0ull;
+  int want = (int)(end - off);
+  int resid = want;
+  error = vn_rdwr(UIO_READ, vp, (caddr_t)out, want, (off_t)off, UIO_SYSSPACE,
+                  IO_NOAUTH, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
+  vnode_close(vp, FREAD, ctx);
+  if (error) {
+    int n = snprintf(out, cap, "read %s off=%llu err=%d\n", path, (unsigned long long)off, error);
+    return n > 0 ? (size_t)n : 0;
+  }
+  size_t got = (size_t)(want - resid);
+  out[got] = 0;
+  return got;
+}
+
+/* 查询 Lockdown / Preferences 关键目录与文件的权限与属主（供 62099 'd' 使用） */
+size_t r11_stat_paths(char *out, size_t cap) {
+  if (!out || cap < 64) return 0;
+  static const char *const paths[] = {
+    "/private/var/root",
+    "/private/var/root/Library",
+    "/private/var/root/Library/Preferences",
+    "/private/var/root/Library/Preferences/com.apple.mobile.ldpair.plist",
+    "/private/var/root/Library/Lockdown",
+    "/private/var/root/Library/Lockdown/pair_records",
+    "/private/var/root/Library/Lockdown/escrow_records",
+    "/private/var/preferences",
+    "/private/var/db/lockdown",
+    "/private/var/mobile",
+    "/private/var/mobile/Library",
+    "/private/var/mobile/Library/Preferences",
+    "/private/var/mobile/Library/Preferences/com.apple.mobile.ldpair.plist",
+    "/private/var/db/com.apple.xpc.launchd",
+  };
+  vfs_context_t ctx = vfs_context_kernel();
+  size_t pos = 0;
+  for (unsigned i = 0; i < sizeof(paths) / sizeof(paths[0]) && pos + 96 < cap; ++i) {
+    vnode_t vp = NULLVP;
+    int err = vnode_lookup(paths[i], 0, &vp, ctx);
+    if (err || !vp) {
+      int n = snprintf(out + pos, cap - pos, "%s: err=%d\n", paths[i], err);
+      if (n > 0) pos += (size_t)n < (cap - pos) ? (size_t)n : (cap - pos - 1);
+      continue;
+    }
+    struct vnode_attr va;
+    VATTR_INIT(&va);
+    VATTR_WANTED(&va, va_mode);
+    VATTR_WANTED(&va, va_uid);
+    VATTR_WANTED(&va, va_gid);
+    VATTR_WANTED(&va, va_data_size);
+    err = vnode_getattr(vp, &va, ctx);
+    vnode_put(vp);
+    if (err) {
+      int n = snprintf(out + pos, cap - pos, "%s: getattr=%d\n", paths[i], err);
+      if (n > 0) pos += (size_t)n < (cap - pos) ? (size_t)n : (cap - pos - 1);
+    } else {
+      int n = snprintf(out + pos, cap - pos, "%s: mode=%o uid=%u gid=%u sz=%llu\n",
+                       paths[i], (unsigned)va.va_mode, (unsigned)va.va_uid,
+                       (unsigned)va.va_gid, (unsigned long long)va.va_data_size);
+      if (n > 0) pos += (size_t)n < (cap - pos) ? (size_t)n : (cap - pos - 1);
+    }
+  }
+  return pos;
+}

@@ -81,8 +81,13 @@ volatile uint32_t native_keyevents_stage, native_keyevents_refused_opens;
 volatile int native_keyevents_status = -1;
 volatile uint64_t native_keyevents_service;
 volatile uint32_t native_aks_opens, native_aks_calls;
-static volatile uint32_t aks_count[96];
-static volatile int32_t aks_rc[96];
+static volatile uint32_t aks_count[128];
+static volatile int32_t aks_rc[128];
+static volatile uint32_t aks_hi_cnt, aks_hi_sel;
+static volatile int32_t aks_hi_rc;
+struct AksShape { uint32_t sel, si, so, sti, sto, di, d_o; uint64_t i0; int32_t rc; };
+static AksShape aks_shapes[12];
+static volatile uint32_t aks_shape_wr;
 }
 
 static IOService *parkedLegacyDisplay = nullptr;
@@ -219,8 +224,41 @@ uint32_t native_aks_lock_state(void) {
 void native_aks_opened(void) { native_aks_opens = native_aks_opens + 1; aksPublish(); }
 void native_aks_call(uint32_t selector, int32_t result) {
     native_aks_calls = native_aks_calls + 1;
-    if (selector < 96) { aks_count[selector] = aks_count[selector] + 1; aks_rc[selector] = result; }
+    if (selector < 128) { aks_count[selector] = aks_count[selector] + 1; aks_rc[selector] = result; }
+    else { aks_hi_cnt = aks_hi_cnt + 1; aks_hi_sel = selector; aks_hi_rc = result; }
     aksPublish();
+}
+void native_aks_note_shape(uint32_t sel, uint32_t si, uint32_t so,
+                           uint32_t sti, uint32_t sto, uint32_t di, uint32_t d_o,
+                           uint64_t i0, int32_t rc) {
+    uint32_t idx = __atomic_fetch_add(&aks_shape_wr, 1u, __ATOMIC_RELAXED) % 12u;
+    aks_shapes[idx] = { sel, si, so, sti, sto, di, d_o, i0, rc };
+}
+size_t r11_aks_diag(char *out, size_t cap) {
+    if (!out || cap < 32) return 0;
+    int n = snprintf(out, cap, "aks st=%u op=%u cl=%u hi=%u(s=%u rc=%x)\n",
+                     native_keyevents_stage, native_aks_opens, native_aks_calls,
+                     aks_hi_cnt, aks_hi_sel, (uint32_t)aks_hi_rc);
+    if (n < 0) return 0;
+    size_t pos = (size_t)n < cap ? (size_t)n : cap - 1;
+    for (uint32_t s = 0; s < 128 && pos + 32 < cap; ++s) {
+        uint32_t c = aks_count[s];
+        if (!c) continue;
+        int m = snprintf(out + pos, cap - pos, "s%u: %u rc=%x\n", s, c, (uint32_t)aks_rc[s]);
+        if (m > 0) pos += (size_t)m < (cap - pos) ? (size_t)m : (cap - pos - 1);
+    }
+    uint32_t total = aks_shape_wr;
+    uint32_t cnt = total < 12u ? total : 12u;
+    for (uint32_t i = 0; i < cnt && pos + 80 < cap; ++i) {
+        uint32_t idx = (total - cnt + i) % 12u;
+        const AksShape &sh = aks_shapes[idx];
+        int m = snprintf(out + pos, cap - pos,
+                         "sh s%u si=%u so=%u st=%u/%u d=%u/%u i0=%llx rc=%x\n",
+                         sh.sel, sh.si, sh.so, sh.sti, sh.sto, sh.di, sh.d_o,
+                         (unsigned long long)sh.i0, (uint32_t)sh.rc);
+        if (m > 0) pos += (size_t)m < (cap - pos) ? (size_t)m : (cap - pos - 1);
+    }
+    return pos;
 }
 
 __attribute__((noreturn)) void native_legacy_backend_guard(unsigned slot, void *obj, void *caller) {

@@ -134,5 +134,43 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  }
  sheng_watchdog_policy_status=error;
  printf("sheng bring-up watchdogd launch policy: %d (hardware watchdog not implemented)\n",error);
+ /* 修复 Data 种子遗留的 uid=501 属主并确保 root/Preferences 与 Lockdown 子目录存在，
+  * 避免 lockdownd/cfprefsd 同步 com.apple.mobile.ldpair 失败 (SavePairRecordFailed)。 */
+ {
+  static const struct { const char *path; int make; int mode; } root_dirs[] = {
+   {"/private/var/root", 0, 0750},
+   {"/private/var/root/Library", 1, 0700},
+   {"/private/var/root/Library/Preferences", 1, 0755},
+   {"/private/var/root/Library/Lockdown", 1, 0755},
+   {"/private/var/root/Library/Lockdown/pair_records", 1, 0700},
+   {"/private/var/root/Library/Lockdown/escrow_records", 1, 0700},
+   {"/private/var/preferences", 0, 0755},
+   {"/private/var/db/lockdown", 0, 0700},
+   {"/private/var/db/com.apple.xpc.launchd", 0, 0755},
+  };
+  for (unsigned i = 0; i < sizeof(root_dirs) / sizeof(root_dirs[0]); ++i) {
+   if (copyout(root_dirs[i].path, scratch, strlen(root_dirs[i].path) + 1)) continue;
+   if (root_dirs[i].make) {
+    struct mkdir_args dm = {.path = scratch, .mode = root_dirs[i].mode};
+    (void)mkdir(p, &dm, &result);
+   }
+   struct chown_args co = {.path = scratch, .uid = 0, .gid = 0};
+   (void)chown(p, &co, &result);
+  }
+  /* 修复 /private/var/mobile 及其 Preferences 的 uid=99 属主，
+   * 使 cfprefsd/lockdownd 能以 mobile (501:501) 写入 com.apple.mobile.ldpair.plist。 */
+  static const char *const mobile_paths[] = {
+   "/private/var/mobile",
+   "/private/var/mobile/Library",
+   "/private/var/mobile/Library/Preferences",
+   "/private/var/mobile/Library/Preferences/com.apple.Accessibility.plist",
+   "/private/var/mobile/Library/Preferences/com.apple.mobile.ldpair.plist",
+  };
+  for (unsigned i = 0; i < sizeof(mobile_paths) / sizeof(mobile_paths[0]); ++i) {
+   if (copyout(mobile_paths[i], scratch, strlen(mobile_paths[i]) + 1)) continue;
+   struct chown_args co = {.path = scratch, .uid = 501, .gid = 501};
+   (void)chown(p, &co, &result);
+  }
+ }
  return error;
 }

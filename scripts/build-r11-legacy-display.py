@@ -37,7 +37,9 @@ ABI_JSON = BOARD / 'scripts/data/ios165-mobile-graphics-legacy-abi.json'
 RECORD = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'
 DISPLAY_SRC = BOARD / 'drivers/R11Display/R11LegacyDisplay.cpp'
 PROBE_SRC = BOARD / 'drivers/R11Display/R11LegacyDisplayProbe.cpp'
-AKS_SRC = ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp'
+AKS_SRC = BOARD / 'drivers/R11Display/NativeKeyStoreEvents.cpp'
+if not AKS_SRC.is_file():
+    AKS_SRC = ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp'
 if not AKS_SRC.is_file():
     AKS_SRC = BOARD.parent / 'UniXNU/drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp'
 GOP_HDR_DIR = ROOT / 'drivers/GopFramebuffer'
