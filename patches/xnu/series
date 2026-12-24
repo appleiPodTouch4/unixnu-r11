@@ -255,6 +255,9 @@ zzz-emmc-fast-pio.patch
 # Bounded persistent eMMC Data RW path (userdata + 8 GiB .. 8.5 GiB + 16 sectors).
 zzz-emmc-data-rw.patch
 
+# Native eMMC speed: 64-bit ADMA2 DMA (256 KiB R / 128 KiB W) + HS200 (192 MHz GPLL4/8 + CMD21 tuning).
+zzz-emmc-native.patch
+
 # Apply launchd disabled.plist policy as root before exec'ing launchd.
 zzz-r11-watchdog-policy.patch
 
