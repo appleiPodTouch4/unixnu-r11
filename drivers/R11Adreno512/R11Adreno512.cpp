@@ -22,6 +22,12 @@
 #include <stdarg.h>
 #include <string.h>
 
+extern "C" {
+extern void wayne_hid_key(int key, int down) __attribute__((weak_import));
+extern volatile uint64_t native_legacy_copy_n __attribute__((weak_import));
+extern volatile uint64_t native_legacy_copy_sum __attribute__((weak_import));
+}
+
 namespace {
 
 constexpr uint64_t kGccPhysBase     = 0x00100000ULL;
@@ -233,7 +239,15 @@ uint32_t gScanoutSeq = 0;
 uint64_t gScanoutTotalUs = 0;
 ScanoutCacheSlot gScanoutCache[kScanoutSlots] = {};
 
-static constexpr size_t kGpuLogCap = 1536u;
+constexpr uint32_t kDynL1Count = 5u;
+uint64_t *gDynL2Virt[kDynL1Count] = {};
+uint64_t  gDynL2Phys[kDynL1Count] = {};
+uint64_t *gDynL3Virt[kDynL1Count][512] = {};
+uint64_t  gDynL3Phys[kDynL1Count][512] = {};
+uint64_t  gKmdNextFence = 0;
+volatile uint64_t gKmdCompletedFence = 0;
+
+static constexpr size_t kGpuLogCap = 2048u;
 char gGpuLog[kGpuLogCap];
 size_t gGpuLogLen = 0;
 
@@ -279,6 +293,59 @@ inline void dcacheCleanInv(const void *ptr, size_t len) {
     __asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
   }
   __asm__ volatile("dsb sy" ::: "memory");
+}
+
+bool allocPtPage(uint64_t **outVirt, uint64_t *outPhys) {
+  IOBufferMemoryDescriptor *d = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+      kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous,
+      4096u, 0x00000000FFFFF000ULL);
+  if (!d) return false;
+  if (d->prepare(kIODirectionInOut) != kIOReturnSuccess) { d->release(); return false; }
+  uint64_t *v = reinterpret_cast<uint64_t *>(d->getBytesNoCopy());
+  const uint64_t p = static_cast<uint64_t>(d->getPhysicalAddress());
+  if (!v || !p) { d->complete(); d->release(); return false; }
+  memset(v, 0, 4096u);
+  dcacheCleanInv(v, 4096u);
+  *outVirt = v;
+  *outPhys = p;
+  return true;
+}
+
+uint32_t measureCpuMhz() {
+  uint64_t ns0 = 0, ns1 = 0;
+  absolutetime_to_nanoseconds(mach_absolute_time(), &ns0);
+  uint64_t cnt = 125000ULL;
+  uint64_t acc = 0;
+  __asm__ volatile(
+      "1:\n"
+      "add %0, %0, #1\n" "add %0, %0, #1\n" "add %0, %0, #1\n" "add %0, %0, #1\n"
+      "add %0, %0, #1\n" "add %0, %0, #1\n" "add %0, %0, #1\n" "add %0, %0, #1\n"
+      "add %0, %0, #1\n" "add %0, %0, #1\n" "add %0, %0, #1\n" "add %0, %0, #1\n"
+      "add %0, %0, #1\n" "add %0, %0, #1\n" "add %0, %0, #1\n" "add %0, %0, #1\n"
+      "subs %1, %1, #1\n"
+      "b.ne 1b\n"
+      : "+r"(acc), "+r"(cnt) :: "cc", "memory");
+  absolutetime_to_nanoseconds(mach_absolute_time(), &ns1);
+  if (acc == 0xdeadbeefULL) gGpuTel.magic ^= 1u;
+  const uint64_t dns = (ns1 > ns0) ? (ns1 - ns0) : 1ULL;
+  return static_cast<uint32_t>((2000000000ULL + dns / 2ULL) / dns);
+}
+
+void readCpuClocks() {
+  gGpuTel.cpu_mhz = measureCpuMhz();
+  MmioRegion sPll, gPll;
+  if (sPll.open(0x17916000ULL, 0x1000ULL)) {
+    gGpuTel.silver_l = sPll.rd(0x4) & 0xffu;
+    sPll.map->release(); sPll.desc->release();
+  }
+  if (gPll.open(0x17816000ULL, 0x1000ULL)) {
+    gGpuTel.gold_l = gPll.rd(0x4) & 0xffu;
+    gPll.map->release(); gPll.desc->release();
+  }
+  gpuLog("[r11-cpu] mhz=%u silver_L=%u(%uMHz) gold_L=%u(%uMHz)\n",
+         gGpuTel.cpu_mhz,
+         gGpuTel.silver_l, (gGpuTel.silver_l * 192u) / 10u,
+         gGpuTel.gold_l, (gGpuTel.gold_l * 192u) / 10u);
 }
 
 inline uint32_t pm4Parity(uint32_t val) {
@@ -537,6 +604,8 @@ void runStage2SmmuAndFence() {
   uint64_t *l2 = gPtVirt + 512u;
   uint64_t *l3Dma = gPtVirt + 2u * 512u;
   l1[0] = (ptPhys + 0x1000ULL) | 0x3ULL;
+  gDynL2Virt[0] = l2;
+  gDynL2Phys[0] = ptPhys + 0x1000ULL;
   l2[1] = (ptPhys + 0x2000ULL) | 0x3ULL;
   for (uint32_t j = 0; j < 8u; ++j) {
     l2[8u + j] = (ptPhys + static_cast<uint64_t>(3u + j) * 0x1000ULL) | 0x3ULL;
@@ -968,22 +1037,40 @@ void gpuWorkerMain(void *, wait_result_t) {
   for (;;) {
     uint32_t cmd = __atomic_exchange_n(&gPendingCmd, 0u, __ATOMIC_ACQ_REL);
     if (cmd != 0u && gGpuLock) {
-      IOLockLock(gGpuLock);
-      if (cmd == '1') {
-        runStage1PowerAndReadOnly();
-      } else if (cmd == '2') {
-        runStage2SmmuAndFence();
-      } else if (cmd == 'Z') {
-        runStageZapAndClk();
-      } else if (cmd == 'E') {
-        runStageBlitProof();
-      } else if (cmd == 'G') {
-        const uint32_t next = (__atomic_load_n(&gScanoutEnabled, __ATOMIC_RELAXED) == 0u) ? 1u : 0u;
-        __atomic_store_n(&gScanoutEnabled, next, __ATOMIC_RELEASE);
-        gGpuTel.scanout_enabled = next;
-        gpuLog("[r11-gpu] HW 2D scanout -> %s\n", next ? "ON" : "OFF");
+      if (cmd == 'M') {
+        r11_gpu_kmd_publish();
+        r11_gpu_kmd_run_selftest();
+        r11_gpu_kmd_run_3d_selftest();
+        r11_gpu_kmd_run_b3_selftest();
+      } else if (cmd == 'H') {
+        if (wayne_hid_key) {
+          wayne_hid_key(3, 1);
+          IOSleep(80);
+          wayne_hid_key(3, 0);
+          gpuLog("[r11-hid] sent synthetic Home (Menu) press/release\n");
+        } else {
+          gpuLog("[r11-hid] wayne_hid_key unavailable\n");
+        }
+      } else if (cmd == 'C') {
+        readCpuClocks();
+      } else {
+        IOLockLock(gGpuLock);
+        if (cmd == '1') {
+          runStage1PowerAndReadOnly();
+        } else if (cmd == '2') {
+          runStage2SmmuAndFence();
+        } else if (cmd == 'Z') {
+          runStageZapAndClk();
+        } else if (cmd == 'E') {
+          runStageBlitProof();
+        } else if (cmd == 'G') {
+          const uint32_t next = (__atomic_load_n(&gScanoutEnabled, __ATOMIC_RELAXED) == 0u) ? 1u : 0u;
+          __atomic_store_n(&gScanoutEnabled, next, __ATOMIC_RELEASE);
+          gGpuTel.scanout_enabled = next;
+          gpuLog("[r11-gpu] HW 2D scanout -> %s\n", next ? "ON" : "OFF");
+        }
+        IOLockUnlock(gGpuLock);
       }
-      IOLockUnlock(gGpuLock);
     }
     IOSleep(20);
   }
@@ -1009,20 +1096,35 @@ extern "C" void r11_gpu_get_telemetry(struct R11GpuTelemetry *out) {
   memcpy(out, const_cast<const R11GpuTelemetry *>(&gGpuTel), sizeof(*out));
 }
 
+extern "C" void r11_gpu_log(const char *fmt, ...) {
+  char line[256];
+  va_list ap;
+  va_start(ap, fmt);
+  int n = vsnprintf(line, sizeof(line), fmt, ap);
+  va_end(ap);
+  if (n <= 0) return;
+  gpuLog("%s", line);
+}
+
 extern "C" size_t r11_gpu_diag(char *out, size_t cap) {
   if (!out || cap == 0u) return 0u;
+  const uint64_t cn = (&native_legacy_copy_n != nullptr) ? native_legacy_copy_n : 0ULL;
+  const uint64_t cs = (&native_legacy_copy_sum != nullptr) ? native_legacy_copy_sum : 0ULL;
+  const uint64_t cpuAvgUs = (cn > 0ULL) ? ((cs / cn) * 1000ULL) / 19200ULL : 0ULL;
   int n = snprintf(
       out, cap,
-      "r11-gpu st=%u err=%u rdy=%u clk=%uMHz zap=%u trust=%08x->%08x\n"
+      "r11-gpu st=%u err=%u rdy=%u clk=%uMHz zap=%u trust=%08x->%08x cpu=%uMHz sL=%u gL=%u\n"
       "pwr cx=%08x gx=%08x 3d=%08x tmr=%08x rbbm=%08x->%08x ao_d=%llu\n"
       "smmu cr0=%08x smr=%08x->%08x s2=%08x->%08x cbar=%08x cba2r=%08x sctlr=%08x gfsr=%08x fsr=%08x far=%08llx\n"
       "cp rptr=%u->%u/%u fence=%08x,%08x wait=%uus scm(sup=%lld init=%lld mem=%lld auth=%lld)\n"
       "blit ok=%u matched=%u/4096 bad=%u wait=%uus\n"
+      "kmd pub=%u ib=%u/%uus 3d=%u(%u/%u,%uus) b3=(a=%u s=%u,%uus) prop=%u plug=%u fop=%u last=%s\n"
       "fb map=%u phys=%08llx %ux%u pitch=%u\n"
-      "scanout en=%u ok=%u fb=%u last=%uus avg=%uus err=%u cache=%u/%u src=%ux%u p=%u\n"
+      "scanout en=%u ok=%u fb=%u last=%uus avg=%uus dc=%uus gpu=%uus copy_n=%llu copy_avg=%lluus err=%u cache=%u/%u src=%ux%u p=%u\n"
       "---log---\n%s",
       gGpuTel.stage, gGpuTel.err, gGpuTel.hw_ready, gGpuTel.gpu_mhz, gGpuTel.zap_ok,
       gGpuTel.trust_before, gGpuTel.trust_after,
+      gGpuTel.cpu_mhz, gGpuTel.silver_l, gGpuTel.gold_l,
       gGpuTel.cx_gdscr_a, gGpuTel.gx_gdscr_a, gGpuTel.gfx3d_cbcr_a, gGpuTel.rbbmtmr_cbcr_a,
       gGpuTel.rbbm_status_b, gGpuTel.rbbm_status_a,
       static_cast<unsigned long long>(gGpuTel.alwayson_t1 - gGpuTel.alwayson_t0),
@@ -1037,10 +1139,18 @@ extern "C" size_t r11_gpu_diag(char *out, size_t cap) {
       static_cast<long long>(gGpuTel.scm_mem_rc),
       static_cast<long long>(gGpuTel.scm_auth_rc),
       gGpuTel.blit_ok, gGpuTel.blit_matched, gGpuTel.blit_first_bad, gGpuTel.blit_wait_us,
+      gGpuTel.kmd_published, gGpuTel.kmd_selftest_ok, gGpuTel.kmd_selftest_us,
+      gGpuTel.kmd_3d_ok, gGpuTel.kmd_3d_inside, gGpuTel.kmd_3d_outside, gGpuTel.kmd_3d_us,
+      gGpuTel.b3_accel_ok, gGpuTel.b3_surf_3d_ok, gGpuTel.b3_surf_3d_us,
+      gGpuTel.metal_prop_reads, gGpuTel.metal_plugin_reads, gGpuTel.metal_foreign_opens,
+      gGpuTel.metal_last_reader[0] ? const_cast<const char *>(gGpuTel.metal_last_reader) : "-",
       gGpuTel.fb_mapped, static_cast<unsigned long long>(gGpuTel.fb_phys),
       gGpuTel.fb_w, gGpuTel.fb_h, gGpuTel.fb_pitch,
       gGpuTel.scanout_enabled, gGpuTel.scanout_frames, gGpuTel.scanout_fallbacks,
-      gGpuTel.scanout_last_us, gGpuTel.scanout_avg_us, gGpuTel.scanout_last_err,
+      gGpuTel.scanout_last_us, gGpuTel.scanout_avg_us,
+      gGpuTel.scanout_dcache_us, gGpuTel.scanout_gpu_us,
+      static_cast<unsigned long long>(cn), static_cast<unsigned long long>(cpuAvgUs),
+      gGpuTel.scanout_last_err,
       gGpuTel.scanout_cache_hits, gGpuTel.scanout_cache_misses,
       gGpuTel.last_src_w, gGpuTel.last_src_h, gGpuTel.last_src_pitch,
       gGpuLog);
@@ -1178,7 +1288,11 @@ extern "C" int r11_gpu_scanout_frame(void *memDescVoid, uint64_t offset, const v
     gGpuTel.scanout_cache_misses = gGpuTel.scanout_cache_misses + 1u;
   }
 
+  uint64_t tDc0 = 0, tDc1 = 0, tG0 = 0;
+  absolutetime_to_nanoseconds(mach_absolute_time(), &tDc0);
   dcacheClean(srcVirt, static_cast<size_t>(totalBytes));
+  absolutetime_to_nanoseconds(mach_absolute_time(), &tDc1);
+  tG0 = tDc1;
 
   const uint64_t srcIova = kGpuSrcIovaBase + static_cast<uint64_t>(useSlot) * 0x01000000ULL + subPageOff;
   const uint64_t dstIova = kGpuFbIovaBase + (gFbPhys & 0xFFFULL);
@@ -1251,6 +1365,8 @@ extern "C" int r11_gpu_scanout_frame(void *memDescVoid, uint64_t offset, const v
 
   absolutetime_to_nanoseconds(mach_absolute_time(), &t1Ns);
   const uint32_t dtUs = (t1Ns > t0Ns) ? static_cast<uint32_t>((t1Ns - t0Ns) / 1000ULL) : 0u;
+  gGpuTel.scanout_dcache_us = (tDc1 > tDc0) ? static_cast<uint32_t>((tDc1 - tDc0) / 1000ULL) : 0u;
+  gGpuTel.scanout_gpu_us    = (t1Ns > tG0)  ? static_cast<uint32_t>((t1Ns - tG0) / 1000ULL) : 0u;
   if (done) {
     gGpuTel.scanout_frames = gGpuTel.scanout_frames + 1u;
     gGpuTel.scanout_last_us = dtUs;
@@ -1270,4 +1386,256 @@ extern "C" int r11_gpu_scanout_frame(void *memDescVoid, uint64_t offset, const v
   }
   IOLockUnlock(gGpuLock);
   return done ? 1 : 0;
+}
+
+extern "C" int r11_gpu_vm_map_desc(uint64_t iova, void *memDescVoid, uint64_t offset,
+                                     uint64_t bytes, uint32_t writable) {
+  if (__atomic_load_n(&gGpuHwReady, __ATOMIC_ACQUIRE) == 0u || !gGpuLock || !gPtVirt || !memDescVoid) return -1;
+  if ((iova & 0xFFFULL) != 0ULL || (offset & 0xFFFULL) != 0ULL || bytes == 0ULL || (bytes & 0xFFFULL) != 0ULL) return -2;
+  // Client VA window: [0x10000000 .. 0x13fffffff] (4.75 GiB, strictly above kernel 256 MiB window)
+  constexpr uint64_t kClientMinIova = 0x10000000ULL;
+  constexpr uint64_t kClientMaxIova = static_cast<uint64_t>(kDynL1Count) * 0x40000000ULL;
+  if (iova < kClientMinIova || iova + bytes > kClientMaxIova || iova + bytes < iova) return -3;
+
+  IOMemoryDescriptor *memDesc = reinterpret_cast<IOMemoryDescriptor *>(memDescVoid);
+  const uint64_t pteAttr = writable
+      ? kLeafAttr
+      : ((1ULL << 10u) | (2ULL << 8u) | (3ULL << 6u) | (1ULL << 5u) | 0x3ULL); // AP_RO (3<<6)
+
+  IOLockLock(gGpuLock);
+  const uint32_t totalPages = static_cast<uint32_t>(bytes >> 12u);
+  uint32_t pIdx = 0u;
+  int rc = 0;
+  while (pIdx < totalPages) {
+    IOByteCount sLen = 0;
+    const uint64_t pAddr = static_cast<uint64_t>(
+        memDesc->getPhysicalSegment(static_cast<IOByteCount>(offset + static_cast<uint64_t>(pIdx) * 4096ULL), &sLen));
+    if (pAddr == 0ULL || sLen == 0u) { rc = -4; break; }
+    uint64_t curP = pAddr & ~0xFFFULL;
+    uint32_t segPages = static_cast<uint32_t>((sLen + (pAddr & 0xFFFULL) + 0xFFFULL) >> 12u);
+    if (segPages == 0u) segPages = 1u;
+
+    for (uint32_t k = 0; k < segPages && pIdx < totalPages; ++k) {
+      const uint64_t va = iova + static_cast<uint64_t>(pIdx) * 4096ULL;
+      const uint32_t i1 = static_cast<uint32_t>((va >> 30u) & 0x1ffu);
+      const uint32_t i2 = static_cast<uint32_t>((va >> 21u) & 0x1ffu);
+      const uint32_t i3 = static_cast<uint32_t>((va >> 12u) & 0x1ffu);
+
+      if (!gDynL2Virt[i1]) {
+        if (!allocPtPage(&gDynL2Virt[i1], &gDynL2Phys[i1])) { rc = -5; break; }
+        gPtVirt[i1] = gDynL2Phys[i1] | 0x3ULL;
+        dcacheClean(&gPtVirt[i1], sizeof(uint64_t));
+      }
+      if (!gDynL3Virt[i1][i2]) {
+        if (!allocPtPage(&gDynL3Virt[i1][i2], &gDynL3Phys[i1][i2])) { rc = -6; break; }
+        gDynL2Virt[i1][i2] = gDynL3Phys[i1][i2] | 0x3ULL;
+        dcacheClean(&gDynL2Virt[i1][i2], sizeof(uint64_t));
+      }
+      gDynL3Virt[i1][i2][i3] = curP | pteAttr;
+      curP += 4096ULL;
+      ++pIdx;
+    }
+    if (rc != 0) break;
+  }
+
+  // Clean touched L3 pages and invalidate CB0 TLB
+  if (rc == 0) {
+    uint64_t va = iova;
+    const uint64_t vaEnd = iova + bytes;
+    while (va < vaEnd) {
+      const uint32_t i1 = static_cast<uint32_t>((va >> 30u) & 0x1ffu);
+      const uint32_t i2 = static_cast<uint32_t>((va >> 21u) & 0x1ffu);
+      if (gDynL3Virt[i1][i2]) dcacheClean(gDynL3Virt[i1][i2], 4096u);
+      va = (va & ~0x1FFFFFULL) + 0x200000ULL;
+    }
+    smmuCb0TlbInvalidate();
+  }
+  IOLockUnlock(gGpuLock);
+  return rc;
+}
+
+extern "C" int r11_gpu_vm_unmap(uint64_t iova, uint64_t bytes) {
+  if (__atomic_load_n(&gGpuHwReady, __ATOMIC_ACQUIRE) == 0u || !gGpuLock || !gPtVirt) return -1;
+  if ((iova & 0xFFFULL) != 0ULL || bytes == 0ULL || (bytes & 0xFFFULL) != 0ULL) return -2;
+  constexpr uint64_t kClientMinIova = 0x10000000ULL;
+  constexpr uint64_t kClientMaxIova = static_cast<uint64_t>(kDynL1Count) * 0x40000000ULL;
+  if (iova < kClientMinIova || iova + bytes > kClientMaxIova || iova + bytes < iova) return -3;
+
+  IOLockLock(gGpuLock);
+  const uint32_t totalPages = static_cast<uint32_t>(bytes >> 12u);
+  for (uint32_t p = 0; p < totalPages; ++p) {
+    const uint64_t va = iova + static_cast<uint64_t>(p) * 4096ULL;
+    const uint32_t i1 = static_cast<uint32_t>((va >> 30u) & 0x1ffu);
+    const uint32_t i2 = static_cast<uint32_t>((va >> 21u) & 0x1ffu);
+    const uint32_t i3 = static_cast<uint32_t>((va >> 12u) & 0x1ffu);
+    if (gDynL3Virt[i1][i2]) gDynL3Virt[i1][i2][i3] = 0ULL;
+  }
+  uint64_t va = iova;
+  const uint64_t vaEnd = iova + bytes;
+  while (va < vaEnd) {
+    const uint32_t i1 = static_cast<uint32_t>((va >> 30u) & 0x1ffu);
+    const uint32_t i2 = static_cast<uint32_t>((va >> 21u) & 0x1ffu);
+    if (gDynL3Virt[i1][i2]) dcacheClean(gDynL3Virt[i1][i2], 4096u);
+    va = (va & ~0x1FFFFFULL) + 0x200000ULL;
+  }
+  smmuCb0TlbInvalidate();
+  IOLockUnlock(gGpuLock);
+  return 0;
+}
+
+extern "C" uint64_t r11_gpu_read_completed_fence(void) {
+  if (!gDmaVirt) return 0ULL;
+  volatile uint32_t *fence = reinterpret_cast<volatile uint32_t *>(gDmaVirt + kOffFence);
+  dcacheCleanInv(const_cast<uint32_t *>(fence + 12), 16u);
+  const uint64_t hw = (static_cast<uint64_t>(fence[13]) << 32u) | fence[12];
+  if (hw > gKmdCompletedFence) gKmdCompletedFence = hw;
+  return gKmdCompletedFence;
+}
+
+extern "C" int r11_gpu_submit_ibs(const uint64_t *iovas, const uint32_t *dwords,
+                                    uint32_t count, uint64_t *outFence) {
+  if (__atomic_load_n(&gGpuHwReady, __ATOMIC_ACQUIRE) == 0u || !gGpuLock || !gDmaVirt) return -1;
+  if (!iovas || !dwords || count == 0u || count > 128u || !outFence) return -2;
+
+  IOLockLock(gGpuLock);
+  const uint64_t nextFence = ++gKmdNextFence;
+  const uint32_t wStart = gRbWptr;
+
+  // Allow preemption/yield in IB and dispatch all indirect buffers via CP_INDIRECT_BUFFER_PFE (0x3f)
+  rbEmit(pkt7(0x1cu, 1u)); rbEmit(0x00000002u); // CP_YIELD_ENABLE
+  for (uint32_t i = 0; i < count; ++i) {
+    if (dwords[i] == 0u) continue;
+    rbEmit(pkt7(0x3fu, 3u)); // CP_INDIRECT_BUFFER_PFE (A5xx)
+    rbEmit(static_cast<uint32_t>(iovas[i] & 0xffffffffULL));
+    rbEmit(static_cast<uint32_t>(iovas[i] >> 32u));
+    rbEmit(dwords[i]);
+  }
+  // Reset render mode to NULL and turn off IB-level yield (matching Linux a5xx_gpu.c)
+  rbEmit(pkt7(0x6cu, 5u));
+  rbEmit(0u); rbEmit(0u); rbEmit(0u); rbEmit(0u); rbEmit(0u);
+  rbEmit(pkt7(0x1cu, 1u)); rbEmit(0x00000001u);
+
+  // Flush CCU + UCHE caches and write 64-bit monotonic completion fence to fence[12..13]
+  const uint64_t evIova = kGpuIovaBase + kOffFence + 56ULL;
+  const uint64_t fnIova = kGpuIovaBase + kOffFence + 48ULL;
+  rbEmit(pkt7(0x46u, 4u)); // PC_CCU_FLUSH_COLOR_TS
+  rbEmit(0x1du);
+  rbEmit(static_cast<uint32_t>(evIova & 0xffffffffULL));
+  rbEmit(static_cast<uint32_t>(evIova >> 32u));
+  rbEmit(static_cast<uint32_t>(nextFence & 0xffffffffULL));
+
+  rbEmit(pkt7(0x46u, 4u)); // CACHE_FLUSH_TS
+  rbEmit(0x04u);
+  rbEmit(static_cast<uint32_t>((evIova + 4ULL) & 0xffffffffULL));
+  rbEmit(static_cast<uint32_t>((evIova + 4ULL) >> 32u));
+  rbEmit(static_cast<uint32_t>(nextFence & 0xffffffffULL));
+
+  rbEmit(pkt7(0x26u, 0u)); // CP_WAIT_FOR_IDLE
+  rbEmit(pkt7(0x3du, 4u)); // CP_MEM_WRITE 64-bit fence
+  rbEmit(static_cast<uint32_t>(fnIova & 0xffffffffULL));
+  rbEmit(static_cast<uint32_t>(fnIova >> 32u));
+  rbEmit(static_cast<uint32_t>(nextFence & 0xffffffffULL));
+  rbEmit(static_cast<uint32_t>(nextFence >> 32u));
+  rbEmit(pkt7(0x26u, 0u)); // CP_WAIT_FOR_IDLE
+
+  uint32_t *rbBase = reinterpret_cast<uint32_t *>(gDmaVirt + kOffRing0);
+  if (gRbWptr > wStart) {
+    dcacheClean(rbBase + wStart, (gRbWptr - wStart) * sizeof(uint32_t));
+  } else {
+    dcacheClean(rbBase + wStart, (8192u - wStart) * sizeof(uint32_t));
+    if (gRbWptr > 0u) dcacheClean(rbBase, gRbWptr * sizeof(uint32_t));
+  }
+  gKgsl.wr(kCpRbWptr, gRbWptr);
+  IOLockUnlock(gGpuLock);
+
+  *outFence = nextFence;
+  return 0;
+}
+
+extern "C" int r11_gpu_wait_fence(uint64_t fence, uint64_t timeoutNs) {
+  if (fence == 0ULL) return 0;
+  if (r11_gpu_read_completed_fence() >= fence) return 0;
+  if (timeoutNs == 0ULL) return -1;
+
+  uint64_t t0 = 0, now = 0;
+  absolutetime_to_nanoseconds(mach_absolute_time(), &t0);
+  const uint64_t deadline = t0 + timeoutNs;
+  for (;;) {
+    IODelay(20);
+    if (r11_gpu_read_completed_fence() >= fence) return 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+    if (now >= deadline) {
+      __atomic_store_n(&gScanoutEnabled, 0u, __ATOMIC_RELEASE);
+      gGpuTel.scanout_enabled = 0u;
+      return -1;
+    }
+  }
+}
+
+extern "C" uint64_t r11_gpu_read_alwayson(void) {
+  if (!gKgsl.base) return 0ULL;
+  const uint32_t hi1 = gKgsl.rd(kRbbmAlwaysOnHi);
+  const uint32_t lo  = gKgsl.rd(kRbbmAlwaysOnLo);
+  const uint32_t hi2 = gKgsl.rd(kRbbmAlwaysOnHi);
+  if (hi1 != hi2) {
+    return (static_cast<uint64_t>(hi2) << 32u) | gKgsl.rd(kRbbmAlwaysOnLo);
+  }
+  return (static_cast<uint64_t>(hi1) << 32u) | lo;
+}
+
+extern "C" void r11_gpu_note_kmd_stats(uint32_t published, uint32_t selftestOk, uint32_t selftestUs,
+                                         uint32_t opens, uint32_t submits, uint32_t bosLive, uint64_t lastFence) {
+  gGpuTel.kmd_published   = published;
+  gGpuTel.kmd_selftest_ok = selftestOk;
+  gGpuTel.kmd_selftest_us = selftestUs;
+  gGpuTel.kmd_opens       = opens;
+  gGpuTel.kmd_submits     = submits;
+  gGpuTel.kmd_bos_live    = bosLive;
+  gGpuTel.kmd_last_fence  = lastFence;
+}
+
+extern "C" void r11_gpu_note_3d_stats(uint32_t ok, uint32_t inside, uint32_t outside, uint32_t us) {
+  gGpuTel.kmd_3d_ok      = ok;
+  gGpuTel.kmd_3d_inside  = inside;
+  gGpuTel.kmd_3d_outside = outside;
+  gGpuTel.kmd_3d_us      = us;
+}
+
+extern "C" void r11_gpu_note_b3_stats(uint32_t accelOk, uint32_t surf3dOk, uint32_t surf3dUs,
+                                        uint32_t propReads, uint32_t pluginReads, uint32_t foreignOpens,
+                                        const char *lastReader) {
+  gGpuTel.b3_accel_ok         = accelOk;
+  gGpuTel.b3_surf_3d_ok       = surf3dOk;
+  gGpuTel.b3_surf_3d_us       = surf3dUs;
+  gGpuTel.metal_prop_reads    = propReads;
+  gGpuTel.metal_plugin_reads  = pluginReads;
+  gGpuTel.metal_foreign_opens = foreignOpens;
+  if (lastReader) {
+    for (uint32_t i = 0; i < 15u; ++i) {
+      const char c = lastReader[i];
+      gGpuTel.metal_last_reader[i] = c;
+      if (c == '\0') break;
+    }
+    gGpuTel.metal_last_reader[15] = '\0';
+  }
+}
+
+extern "C" void r11_gpu_dump_hang_state(char *buf, uint32_t len) {
+  if (!buf || len == 0u) return;
+  if (!gKgsl.base || !gSmmu.base) {
+    snprintf(buf, len, "unmapped");
+    return;
+  }
+  const uint32_t rbbm = gKgsl.rd(kRbbmStatus);
+  const uint32_t rint = gKgsl.rd(kRbbmInt0Status);
+  const uint32_t rptr = gKgsl.rd(kCpRbRptr);
+  const uint32_t ib1b = gKgsl.rd(R(0x0b1fu));
+  const uint32_t ib1s = gKgsl.rd(R(0x0b21u));
+  const uint32_t gfsr = gSmmu.rd(kSmmuGfsr);
+  const uint32_t fsr  = gSmmu.rd(kSmmuCb0Base + kCbFsr);
+  const uint64_t far  = (static_cast<uint64_t>(gSmmu.rd(kSmmuCb0Base + kCbFarHi)) << 32u) |
+                        gSmmu.rd(kSmmuCb0Base + kCbFarLo);
+  snprintf(buf, len, "rbbm=%08x int=%08x rptr=%u/%u ib1=%08x/%u gfsr=%08x fsr=%08x far=%08llx",
+           rbbm, rint, rptr, gRbWptr, ib1b, ib1s, gfsr, fsr,
+           static_cast<unsigned long long>(far));
 }

@@ -80,15 +80,58 @@ struct R11GpuTelemetry {
   uint32_t last_src_w;
   uint32_t last_src_h;
   uint32_t last_src_pitch;
+  uint32_t scanout_dcache_us;
+  uint32_t scanout_gpu_us;
+  uint32_t cpu_mhz;
+  uint32_t silver_l;
+  uint32_t gold_l;
+
+  uint32_t kmd_published;
+  uint32_t kmd_selftest_ok;
+  uint32_t kmd_selftest_us;
+  uint32_t kmd_opens;
+  uint32_t kmd_submits;
+  uint32_t kmd_bos_live;
+  uint64_t kmd_last_fence;
+  uint32_t kmd_3d_ok;
+  uint32_t kmd_3d_inside;
+  uint32_t kmd_3d_outside;
+  uint32_t kmd_3d_us;
+  uint32_t b3_accel_ok;
+  uint32_t b3_surf_3d_ok;
+  uint32_t b3_surf_3d_us;
+  uint32_t metal_prop_reads;
+  uint32_t metal_plugin_reads;
+  uint32_t metal_foreign_opens;
+  char     metal_last_reader[16];
 };
 
-void   r11_gpu_start(void);
-void   r11_gpu_cmd(char ch);
-size_t r11_gpu_diag(char *out, size_t cap);
-void   r11_gpu_get_telemetry(struct R11GpuTelemetry *out);
-void   r11_gpu_scanout_init(uint64_t fbPhys, uint32_t width, uint32_t height, uint32_t rowBytes);
-int    r11_gpu_scanout_frame(void *memDesc, uint64_t offset, const void *srcVirt,
-                             uint32_t srcPitch, uint32_t width, uint32_t height, uint32_t pixelFormat);
+void     r11_gpu_start(void);
+void     r11_gpu_cmd(char ch);
+void     r11_gpu_log(const char *fmt, ...);
+size_t   r11_gpu_diag(char *out, size_t cap);
+void     r11_gpu_get_telemetry(struct R11GpuTelemetry *out);
+void     r11_gpu_scanout_init(uint64_t fbPhys, uint32_t width, uint32_t height, uint32_t rowBytes);
+int      r11_gpu_scanout_frame(void *memDesc, uint64_t offset, const void *srcVirt,
+                               uint32_t srcPitch, uint32_t width, uint32_t height, uint32_t pixelFormat);
+
+int      r11_gpu_vm_map_desc(uint64_t iova, void *memDesc, uint64_t offset, uint64_t bytes, uint32_t writable);
+int      r11_gpu_vm_unmap(uint64_t iova, uint64_t bytes);
+int      r11_gpu_submit_ibs(const uint64_t *iovas, const uint32_t *dwords, uint32_t count, uint64_t *outFence);
+int      r11_gpu_wait_fence(uint64_t fence, uint64_t timeoutNs);
+uint64_t r11_gpu_read_alwayson(void);
+uint64_t r11_gpu_read_completed_fence(void);
+void     r11_gpu_note_kmd_stats(uint32_t published, uint32_t selftestOk, uint32_t selftestUs,
+                                uint32_t opens, uint32_t submits, uint32_t bosLive, uint64_t lastFence);
+void     r11_gpu_note_3d_stats(uint32_t ok, uint32_t inside, uint32_t outside, uint32_t us);
+void     r11_gpu_note_b3_stats(uint32_t accelOk, uint32_t surf3dOk, uint32_t surf3dUs,
+                               uint32_t propReads, uint32_t pluginReads, uint32_t foreignOpens,
+                               const char *lastReader);
+void     r11_gpu_dump_hang_state(char *buf, uint32_t len);
+void     r11_gpu_kmd_publish(void);
+void     r11_gpu_kmd_run_selftest(void);
+void     r11_gpu_kmd_run_3d_selftest(void);
+void     r11_gpu_kmd_run_b3_selftest(void);
 
 #ifdef __cplusplus
 }

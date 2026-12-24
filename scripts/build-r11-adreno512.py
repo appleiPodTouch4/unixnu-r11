@@ -75,9 +75,18 @@ def main():
     record = json.loads(RECORD.read_text().strip().rstrip(','))
     raw_obj = OUT / 'R11Adreno512.o'
     compile_cxx(record, GPU_DIR / 'R11Adreno512.cpp', raw_obj)
+    kmd_raw = OUT / 'R11Adreno512Kmd.o'
+    kmd_late = OUT / 'R11Adreno512Kmd.late.o'
+    compile_cxx(record, GPU_DIR / 'R11Adreno512Kmd.cpp', kmd_raw)
+    run([
+        sys.executable, MACHO_COPY,
+        '--remove-section=__DATA,__mod_init_func',
+        '--globalize-symbol=__GLOBAL__sub_I_R11Adreno512Kmd.cpp',
+        kmd_raw, kmd_late,
+    ])
     archive = OUT / 'libR11Adreno512.a'
     archive.unlink(missing_ok=True)
-    run(['xcrun', 'ar', 'rcs', archive, raw_obj])
+    run(['xcrun', 'ar', 'rcs', archive, raw_obj, kmd_late])
     print(f'R11Adreno512: built {archive}')
 
 

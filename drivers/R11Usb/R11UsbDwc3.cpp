@@ -794,8 +794,9 @@ static void muxHandleTcp(const uint8_t *tcp, uint32_t len)
         muxDiagSendSlice(*c, gDiagBuf, n);
         c->tx_seq += n;
       }
-    } else if (cmd == '1' || cmd == '2' || cmd == 'Z' || cmd == 'E' || cmd == 'G') {
-      /* 分阶段触发 Adreno 512 点亮与 HW 2D Blit */
+    } else if (cmd == '1' || cmd == '2' || cmd == 'Z' || cmd == 'E' || cmd == 'G' ||
+               cmd == 'M' || cmd == 'H' || cmd == 'C') {
+      /* 分阶段触发 Adreno 512 点亮、KMD 3D 自测、CPU 频率采样与 Home 键对比测试 */
       if (r11_gpu_cmd) {
         r11_gpu_cmd(static_cast<char>(cmd));
         char qmsg[32];
