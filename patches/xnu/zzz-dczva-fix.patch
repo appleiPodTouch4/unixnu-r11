@@ -1,0 +1,116 @@
+--- a/osfmk/arm64/proc_reg.h
++++ b/osfmk/arm64/proc_reg.h
+@@ -1096,7 +1096,7 @@
+ #define MAIR_POSTED                    0x04 /* Device Memory, nGnRE (strongly ordered, posted writes) */
+ #define MAIR_POSTED_REORDERED          0x08 /* Device Memory, nGRE (reorderable, posted writes) */
+ #define MAIR_POSTED_COMBINED_REORDERED 0x0C /* Device Memory, GRE (reorderable, gathered writes, posted writes) */
+-#define MAIR_WRITECOMB                 0x44 /* Normal Memory, Outer Non-Cacheable, Inner Non-Cacheable */
++#define MAIR_WRITECOMB                 0xFF /* SDM660 Kryo 260: Normal WB so dc zva on WCOMB/IOSurface does not trap */
+ #define MAIR_WRITETHRU                 0xBB /* Normal Memory, Outer Write-through, Inner Write-through */
+ #define MAIR_WRITEBACK                 0xFF /* Normal Memory, Outer Write-back, Inner Write-back */
+ #define MAIR_INNERWRITEBACK            0x4F /* Normal Memory, Outer Non-Cacheable, Inner Write-back */
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -5682,18 +5682,22 @@
+ 		// mapping against side-channel attacks. On pre-H14 platforms,
+ 		// the accesses will still be strongly ordered.
+ 		if (is_dram_addr(pa)) {
+-			pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_POSTED_COMBINED_REORDERED);
++			/* Keep R11 GOP splash framebuffer (0x9d400000..0x9f800000) uncached;
++			 * map other DRAM VM_WIMG_IO (e.g. IOSurface) as Normal WB so unaligned
++			 * ldp and dc zva do not trigger Alignment Fault on SDM660 Kryo 260. */
++			if (pa >= 0x9d400000ULL && pa < 0x9f800000ULL) {
++				pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_POSTED_COMBINED_REORDERED);
++			} else {
++				pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) | ARM_PTE_SH(SH_OUTER_MEMORY);
++			}
+ 		} else {
+ 			pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_DISABLE);
+ 		}
+ 		pte |= ARM_PTE_NX | ARM_PTE_PNX;
+ 		break;
+ 	case VM_WIMG_RT:
+-#if HAS_UCNORMAL_MEM
+-		pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB);
+-#else
+-		pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_DISABLE);
+-#endif
++		/* Map VM_WIMG_RT as Normal WB+SH on SDM660 (BCM2837 lacks HAS_UCNORMAL_MEM). */
++		pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) | ARM_PTE_SH(SH_OUTER_MEMORY);
+ 		pte |= ARM_PTE_NX | ARM_PTE_PNX;
+ 		break;
+ 	case VM_WIMG_POSTED:
+@@ -5710,7 +5716,7 @@
+ 		pte |= ARM_PTE_NX | ARM_PTE_PNX;
+ 		break;
+ 	case VM_WIMG_WCOMB:
+-		pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB);
++		pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) | ARM_PTE_SH(SH_OUTER_MEMORY);
+ 		pte |= ARM_PTE_NX | ARM_PTE_PNX;
+ 		break;
+ 	case VM_WIMG_WTHRU:
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1312,10 +1312,61 @@
++volatile uint32_t r11_align_cnt = 0;
++volatile uint64_t r11_align_far = 0;
++volatile uint64_t r11_align_par = 0;
++volatile uint32_t r11_align_insn = 0;
++volatile uint32_t r11_align_esr = 0;
++volatile uint32_t r11_dczva_emul_cnt = 0;
++
+ static int
+ handle_alignment_fault_from_user(arm_saved_state_t *state, kern_return_t *vmfr)
+ {
+ 	int ret = -1;
++	uint32_t insn = 0;
++	uint64_t pc = 0;
++	uint64_t far = 0;
++	uint64_t par = 0;
+ 
+-#pragma unused (state)
+ #pragma unused (vmfr)
++	if (!is_saved_state64(state)) {
++		return ret;
++	}
++	pc = (uint64_t)get_saved_state_pc(state);
++	far = (uint64_t)get_saved_state_far(state);
++	r11_align_cnt++;
++	r11_align_far = far;
++	r11_align_esr = (uint32_t)get_saved_state_esr(state);
++	{
++		boolean_t intr = ml_set_interrupts_enabled(FALSE);
++		__asm__ volatile("at s1e0r, %1\n\tisb\n\tmrs %0, par_el1" : "=r"(par) : "r"(far));
++		ml_set_interrupts_enabled(intr);
++	}
++	r11_align_par = par;
++	if (copyin((user_addr_t)pc, &insn, sizeof(insn)) != 0) {
++		return ret;
++	}
++	r11_align_insn = insn;
++	/*
++	 * On Qualcomm Kryo 260 (SDM660), `dc zva` on Non-Cacheable or Device mappings
++	 * raises Alignment Fault (DFSC=0x21). Emulate it with normal stores so user
++	 * `___bzero` (e.g. CA::OGL::SWContext::set_surface) does not raise SIGBUS.
++	 */
++	if ((insn & 0xFFFFFFE0U) == 0xD50B7420U) {
++		uint32_t xt = insn & 0x1FU;
++		uint64_t dczid = 0;
++		__asm__ volatile("mrs %0, dczid_el0" : "=r"(dczid));
++		if (xt < 29U && !(dczid & 0x10ULL)) {
++			uint64_t bs = 4ULL << (dczid & 0xFULL);
++			if (bs >= 4ULL && bs <= 256ULL) {
++				static const uint8_t zeros[256] = {0};
++				uint64_t addr = (uint64_t)get_saved_state_reg(state, xt) & ~(bs - 1ULL);
++				if (copyout(zeros, (user_addr_t)addr, (vm_size_t)bs) == 0) {
++					r11_dczva_emul_cnt++;
++					set_saved_state_pc(state, (register_t)(pc + 4ULL));
++					return 0;
++				}
++				return EFAULT;
++			}
++		}
++	}
+ 
+ 	return ret;
+ }

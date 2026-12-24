@@ -261,3 +261,6 @@ zzz-emmc-native.patch
 # Apply launchd disabled.plist policy as root before exec'ing launchd.
 zzz-r11-watchdog-policy.patch
 
+# Fix SDM660 Kryo 260 dc zva Alignment Fault (backboardd SIGBUS on WCOMB/IOSurface).
+zzz-dczva-fix.patch
+

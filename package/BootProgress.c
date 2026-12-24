@@ -1779,6 +1779,31 @@ size_t boot_progress_spawn_rows(char *out,size_t cap) {
 #define SP_ROW(...) do{int w=snprintf(out+at,cap>at?cap-at:0,__VA_ARGS__);if(w>0)at+=(size_t)w;if(at>=cap)at=cap?cap-1:0;}while(0)
   if(cap<256)return 0;
   if(!__atomic_exchange_n(&exit_lock,1,__ATOMIC_ACQUIRE)) {
+    SP_ROW("BB_STAT exec=%u ex=%u st=%x ns=%u | SB ex=%u st=%x ns=%u code=%llx | MS ex=%u st=%x\n",
+           r11_ui_bb_exec,r11_ui_bb_ex,r11_ui_bb_st,r11_ui_bb_ns,
+           r11_ui_sb_ex,r11_ui_sb_st,r11_ui_sb_ns,(unsigned long long)r11_ui_sb_code,
+           r11_ms_ex,r11_ms_st);
+    {
+      extern volatile uint32_t r11_align_cnt __attribute__((weak_import));
+      extern volatile uint64_t r11_align_far __attribute__((weak_import));
+      extern volatile uint64_t r11_align_par __attribute__((weak_import));
+      extern volatile uint32_t r11_align_insn __attribute__((weak_import));
+      extern volatile uint32_t r11_align_esr __attribute__((weak_import));
+      extern volatile uint32_t r11_dczva_emul_cnt __attribute__((weak_import));
+      if(&r11_align_cnt && r11_align_cnt)
+        SP_ROW("ALIGN cnt=%u dczva=%u far=%llx par=%llx insn=%08x esr=%08x\n",
+               r11_align_cnt,(&r11_dczva_emul_cnt?r11_dczva_emul_cnt:0u),
+               (unsigned long long)(&r11_align_far?r11_align_far:0ULL),
+               (unsigned long long)(&r11_align_par?r11_align_par:0ULL),
+               (&r11_align_insn?r11_align_insn:0u),
+               (&r11_align_esr?r11_align_esr:0u));
+    }
+    if(r11_bb_crash[0])SP_ROW("BB_CRASH %.319s\n",r11_bb_crash);
+    if(r11_bb_reason[0])SP_ROW("BB_REASON %.199s\n",r11_bb_reason);
+    if(r11_sb_crash[0])SP_ROW("SB_CRASH %.319s\n",r11_sb_crash);
+    if(r11_sb_reason[0])SP_ROW("SB_REASON %.199s\n",r11_sb_reason);
+    if(r11_ms_crash[0])SP_ROW("MS_CRASH %.319s\n",r11_ms_crash);
+    if(r11_lsd_crash[0])SP_ROW("LSD_CRASH %.319s\n",r11_lsd_crash);
     if(exit_records.thrown[0])SP_ROW("THROW %.330s\n",exit_records.thrown);
     // The latest abort's reason text from the dying process's heap (the uncaught-exception line), which only the banner showed before.
     if(exit_records.reason[0])SP_ROW("REASON %.330s\n",exit_records.reason);

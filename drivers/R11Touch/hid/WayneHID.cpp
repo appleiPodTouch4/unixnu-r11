@@ -357,6 +357,7 @@ protected:
 private:
   IOLock *fLock;
   bool    fDown[WAYNE_TOUCH_FINGERS];
+  bool    fEdgeTip[WAYNE_TOUCH_FINGERS];
   IOFixed fX[WAYNE_TOUCH_FINGERS];
   IOFixed fY[WAYNE_TOUCH_FINGERS];
 };
@@ -505,9 +506,13 @@ WayneHIDTouch::touchFrame(const uint8_t *downMask, const int *xArr, const int *y
     return;
   }
   collection->setIntegerValue(kIOHIDEventFieldDigitizerCollection, TRUE);
+  collection->setIntegerValue(kIOHIDEventFieldDigitizerIsDisplayIntegrated, TRUE);
 
   UInt32 cmask = 0u;
   bool anyDown = false;
+  const IOFixed kTopEdge = static_cast<IOFixed>((3LL << 16) / 100LL);
+  const IOFixed kBotEdge = static_cast<IOFixed>((96LL << 16) / 100LL);
+  const IOFixed kSideEdge = static_cast<IOFixed>((3LL << 16) / 100LL);
   for (int i = 0; i < WAYNE_TOUCH_FINGERS; i++) {
     const bool was = fDown[i];
     const bool d = nd[i];
@@ -530,7 +535,15 @@ WayneHIDTouch::touchFrame(const uint8_t *downMask, const int *xArr, const int *y
     }
     if (!was && d) {
       mask |= kIOHIDDigitizerEventIdentity;
+      if (ny[i] <= kTopEdge || ny[i] >= kBotEdge ||
+          nx[i] <= kSideEdge || nx[i] >= (65536 - kSideEdge)) {
+        fEdgeTip[i] = true;
+      }
     }
+    if (fEdgeTip[i]) {
+      mask |= kIOHIDDigitizerEventFromEdgeTip;
+    }
+    child->setIntegerValue(kIOHIDEventFieldDigitizerIsDisplayIntegrated, TRUE);
     child->setIntegerValue(kIOHIDEventFieldDigitizerIndex, i);
     child->setIntegerValue(kIOHIDEventFieldDigitizerIdentity, i + 2);
     child->setIntegerValue(kIOHIDEventFieldDigitizerTouch, d);
@@ -542,6 +555,8 @@ WayneHIDTouch::touchFrame(const uint8_t *downMask, const int *xArr, const int *y
     if (d) {
       fX[i] = nx[i];
       fY[i] = ny[i];
+    } else {
+      fEdgeTip[i] = false;
     }
     cmask |= mask;
     anyDown |= d;
@@ -553,6 +568,7 @@ WayneHIDTouch::touchFrame(const uint8_t *downMask, const int *xArr, const int *y
   collection->setIntegerValue(kIOHIDEventFieldDigitizerRange, anyDown);
   collection->setIntegerValue(kIOHIDEventFieldDigitizerTouch, anyDown);
   collection->setIntegerValue(kIOHIDEventFieldDigitizerEventMask, cmask);
+  collection->setIntegerValue(kIOHIDEventFieldDigitizerChildEventMask, cmask);
   collection->setIntegerValue(kIOHIDEventFieldDigitizerButtonMask, anyDown ? 1 : 0);
   IOLockUnlock(fLock);
 

@@ -238,6 +238,7 @@ static uint64_t  gDmaPhys = 0ULL;
 static volatile uint32_t gQuiesceRequested = 0u;
 static volatile uint32_t gQuiesced         = 0u;
 static volatile uint32_t gRebootRequested  = 0u;
+static volatile int32_t  gPendingKey       = -1;
 static uint32_t gUsbMode = 1u; /* 1 = Apple iPad USBMux (0x05AC:0x12AB), 0 = 独立 CDC-ACM 串口 (0x0525:0xA4A7) */
 
 /* Control transfer state */
@@ -906,6 +907,13 @@ static void muxHandleTcp(const uint8_t *tcp, uint32_t len)
         muxDiagSendSlice(*c, gDiagBuf, n);
         c->tx_seq += n;
       }
+    } else if (cmd == 'H' || cmd == 'U' || cmd == 'D' || cmd == 'W') {
+      const int32_t key = (cmd == 'W') ? 0 : (cmd == 'U') ? 1 : (cmd == 'D') ? 2 : 3;
+      __atomic_store_n(&gPendingKey, key, __ATOMIC_RELEASE);
+      const char kmsg[] = "key queued\n";
+      muxSendTcp(c->dport, c->sport, c->tx_seq, c->rx_seq, kTcpAck,
+                 reinterpret_cast<const uint8_t *>(kmsg), sizeof(kmsg) - 1u);
+      c->tx_seq += sizeof(kmsg) - 1u;
     } else {
       char msg[1536];
       uint32_t mlen = formatDiagSnapshot(msg, sizeof(msg));
@@ -1948,6 +1956,12 @@ static void usbWorkerMain(void *param, wait_result_t wr)
         (void)boot_reset_bootloader(text, sizeof(text));
       }
       __atomic_store_n(&gRebootRequested, 0u, __ATOMIC_RELEASE);
+    }
+    const int32_t pkey = __atomic_exchange_n(&gPendingKey, -1, __ATOMIC_ACQ_REL);
+    if (pkey >= 0) {
+      wayne_hid_key(pkey, 1);
+      IOSleep(80u);
+      wayne_hid_key(pkey, 0);
     }
     IOSleep(2u);
   }
