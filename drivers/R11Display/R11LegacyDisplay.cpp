@@ -43,6 +43,8 @@ bool native_legacy_prepare_scanout(void);
 void native_legacy_transfer_observed(IOReturn, const void *, uint64_t);
 void native_legacy_copy_timing_observed(uint64_t ticks, uint64_t bytes);
 void native_legacy_retirement_observed(IOService *);
+extern void r11_gpu_scanout_init(uint64_t fbPhys, uint32_t width, uint32_t height, uint32_t rowBytes) __attribute__((weak_import));
+extern int r11_gpu_scanout_frame(void *memDesc, uint64_t offset, const void *srcVirt, uint32_t srcPitch, uint32_t width, uint32_t height, uint32_t pixelFormat) __attribute__((weak_import));
 extern volatile uint64_t native_legacy_rej_surfaces[4];
 extern volatile uint32_t native_legacy_rej_size[2];
 
@@ -346,14 +348,20 @@ public:
         }
         uint64_t copyStart;
         __asm__ volatile("isb\n\tmrs %0, cntpct_el0" : "=r"(copyStart));
-        if (!native_legacy_copy_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
+        const bool gpuBlitOk = r11_gpu_scanout_frame &&
+            r11_gpu_scanout_frame(memory, 0,
+                reinterpret_cast<const void *>(source->getVirtualAddress()),
+                (uint32_t)sourceStride, width, height, 0x42475241u) != 0;
+        if (!gpuBlitOk && !native_legacy_copy_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
             bootMapping->getLength(), video.v_rowBytes, reinterpret_cast<const void *>(source->getVirtualAddress()),
             source->getLength(), sourceStride, width, height)) {
             OSSafeReleaseNULL(source);
             native_legacy_transfer_observed(kIOReturnBadArgument, request, 0);
             return;
         }
-        __asm__ volatile("dsb sy" ::: "memory");
+        if (!gpuBlitOk) {
+            __asm__ volatile("dsb sy" ::: "memory");
+        }
         uint64_t copyEnd;
         __asm__ volatile("isb\n\tmrs %0, cntpct_el0" : "=r"(copyEnd));
         uint64_t length = (uint64_t)width * height * 4;
@@ -499,6 +507,10 @@ public:
                 mapping = nullptr;
                 primary = true;
                 valid = native_legacy_gop_mapping_observed(this, bootMapping, width, height);
+                if (valid && r11_gpu_scanout_init) {
+                    r11_gpu_scanout_init((uint64_t)video.v_baseAddr, (uint32_t)video.v_width,
+                                         (uint32_t)video.v_height, (uint32_t)video.v_rowBytes);
+                }
             }
         }
         OSSafeReleaseNULL(mapping);

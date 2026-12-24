@@ -29,6 +29,7 @@ extern void boot_progress_stage(const char *) __attribute__((weak_import));
 extern void r11_touch_start(void) __attribute__((weak_import));
 extern void r11_usb_start(void) __attribute__((weak_import));
 extern void r11_battery_start(void) __attribute__((weak_import));
+extern void r11_gpu_start(void) __attribute__((weak_import));
 extern char boot_progress_ext[8][48];
 
 // BootProgress panel counters (strong definitions overriding weak BootProgressStubs.c)
@@ -580,6 +581,7 @@ void native_legacy_display_late_probe(void) {
         if (r11_touch_start) r11_touch_start();
         if (r11_usb_start) r11_usb_start();
         if (r11_battery_start) r11_battery_start();
+        if (r11_gpu_start) r11_gpu_start();
         OSSafeReleaseNULL(armIo);
         return;
     }

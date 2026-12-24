@@ -51,6 +51,8 @@ extern volatile uint32_t native_keyevents_stage __attribute__((weak_import));
 extern volatile uint32_t native_aks_opens __attribute__((weak_import));
 extern volatile uint32_t native_aks_calls __attribute__((weak_import));
 extern size_t r11_aks_diag(char *out, size_t cap) __attribute__((weak_import));
+extern void r11_gpu_cmd(char ch) __attribute__((weak_import));
+extern size_t r11_gpu_diag(char *out, size_t cap) __attribute__((weak_import));
 extern size_t r11_read_file_tail(const char *path, uint32_t page, char *out, size_t cap) __attribute__((weak_import));
 extern size_t r11_stat_paths(char *out, size_t cap) __attribute__((weak_import));
 }
@@ -775,6 +777,39 @@ static void muxHandleTcp(const uint8_t *tcp, uint32_t len)
         const uint32_t n = (gDiagLogLen > 3500u) ? 3500u : gDiagLogLen;
         muxDiagSendSlice(*c, gDiagBuf, n);
         c->tx_seq += n;
+      }
+    } else if (cmd == 'g') {
+      /* 导出 Adreno 512 硬件状态与最近日志（无副作用） */
+      gDiagLogLen = 0u;
+      if (r11_gpu_diag) {
+        gDiagLogLen = static_cast<uint32_t>(r11_gpu_diag(reinterpret_cast<char *>(gDiagBuf), sizeof(gDiagBuf)));
+      }
+      if (gDiagLogLen == 0u) {
+        const char nm[] = "gpu unavailable\n";
+        muxSendTcp(c->dport, c->sport, c->tx_seq, c->rx_seq, kTcpAck,
+                   reinterpret_cast<const uint8_t *>(nm), sizeof(nm) - 1u);
+        c->tx_seq += sizeof(nm) - 1u;
+      } else {
+        const uint32_t n = (gDiagLogLen > 3500u) ? 3500u : gDiagLogLen;
+        muxDiagSendSlice(*c, gDiagBuf, n);
+        c->tx_seq += n;
+      }
+    } else if (cmd == '1' || cmd == '2' || cmd == 'Z' || cmd == 'E' || cmd == 'G') {
+      /* 分阶段触发 Adreno 512 点亮与 HW 2D Blit */
+      if (r11_gpu_cmd) {
+        r11_gpu_cmd(static_cast<char>(cmd));
+        char qmsg[32];
+        int qn = snprintf(qmsg, sizeof(qmsg), "gpu queued %c\n", static_cast<char>(cmd));
+        if (qn > 0) {
+          muxSendTcp(c->dport, c->sport, c->tx_seq, c->rx_seq, kTcpAck,
+                     reinterpret_cast<const uint8_t *>(qmsg), static_cast<uint32_t>(qn));
+          c->tx_seq += static_cast<uint32_t>(qn);
+        }
+      } else {
+        const char nm[] = "gpu unavailable\n";
+        muxSendTcp(c->dport, c->sport, c->tx_seq, c->rx_seq, kTcpAck,
+                   reinterpret_cast<const uint8_t *>(nm), sizeof(nm) - 1u);
+        c->tx_seq += sizeof(nm) - 1u;
       }
     } else if (cmd == 't' || cmd == 'm' || cmd == 'a' || cmd == 'b' || cmd == 'f' || cmd == 'S') {
       const char *target = (cmd == 't') ? "lockdownd" :

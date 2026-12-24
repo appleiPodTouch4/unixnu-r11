@@ -54,6 +54,7 @@ archives = [
   "build-r11-touch.py",
   "build-r11-usb.py",
   "build-r11-battery.py",
+  "build-r11-adreno512.py",
 ]
 
 [device_tree]
