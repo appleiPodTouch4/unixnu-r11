@@ -7,6 +7,9 @@
 #include <sys/sysproto.h>
 #include <sys/fcntl.h>
 #include <sys/stat.h>
+#include <sys/vnode.h>
+#include <sys/uio.h>
+#include <sys/dirent.h>
 #include <pexpert/pexpert.h>
 
 static const char policy_head[] =
@@ -60,6 +63,57 @@ static int append_job(const char **cursor) {
   if(strlcat(policy,"</key><true/>",sizeof(policy))>=sizeof(policy))return EINVAL;
  }
  *cursor=*e?e+1:e;return 0;
+}
+
+/* 递归扫描指定 Preferences 目录，仅将遗留的 uid/gid=99 (_unknown) 条目修正为 mobile (501:501)，不动 root 等其他属主 */
+static unsigned sheng_fix_uid99_dir(proc_t p, uint64_t scratch, const char *dir_path) {
+ static char buf[4096];
+ static char child[256];
+ vfs_context_t ctx = vfs_context_kernel();
+ vnode_t dir = NULLVP;
+ if (vnode_lookup(dir_path, 0, &dir, ctx) || vnode_vtype(dir) != VDIR) {
+  if (dir) vnode_put(dir);
+  return 0;
+ }
+ unsigned fixed = 0;
+ off_t off = 0;
+ int32_t result = 0;
+ for (int eof = 0; !eof;) {
+  uio_t uio = uio_create(1, off, UIO_SYSSPACE, UIO_READ);
+  if (!uio) break;
+  uio_addiov(uio, CAST_USER_ADDR_T(buf), sizeof(buf));
+  int cnt = 0;
+  int err = VNOP_READDIR(dir, uio, 0, &eof, &cnt, ctx);
+  size_t got = sizeof(buf) - (size_t)uio_resid(uio);
+  off = uio_offset(uio);
+  uio_free(uio);
+  if (err || !got) break;
+  for (size_t at = 0; at + offsetof(struct dirent, d_name) <= got;) {
+   const struct dirent *d = (const struct dirent *)(buf + at);
+   if (!d->d_reclen) { eof = 1; break; }
+   at += d->d_reclen;
+   if (!d->d_ino || (d->d_namlen == 1 && d->d_name[0] == '.') ||
+       (d->d_namlen == 2 && d->d_name[0] == '.' && d->d_name[1] == '.')) continue;
+   if ((size_t)snprintf(child, sizeof(child), "%s/%.*s", dir_path, (int)d->d_namlen, d->d_name) >= sizeof(child)) continue;
+   vnode_t vp = NULLVP;
+   if (vnode_lookup(child, 0, &vp, ctx)) continue;
+   struct vnode_attr va;
+   VATTR_INIT(&va);
+   VATTR_WANTED(&va, va_uid);
+   VATTR_WANTED(&va, va_gid);
+   int gerr = vnode_getattr(vp, &va, ctx);
+   vnode_put(vp);
+   if (gerr) continue;
+   if (va.va_uid == 99 || va.va_gid == 99) {
+    if (copyout(child, scratch, strlen(child) + 1) == 0) {
+     struct chown_args co = {.path = scratch, .uid = 501, .gid = 501};
+     if (chown(p, &co, &result) == 0) ++fixed;
+    }
+   }
+  }
+ }
+ vnode_put(dir);
+ return fixed;
 }
 
 int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
@@ -158,19 +212,20 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
    (void)chown(p, &co, &result);
   }
   /* 修复 /private/var/mobile 及其 Preferences 的 uid=99 属主，
-   * 使 cfprefsd/lockdownd 能以 mobile (501:501) 写入 com.apple.mobile.ldpair.plist。 */
+   * 使 cfprefsd/lockdownd/Settings 能以 mobile (501:501) 写入 .GlobalPreferences.plist 等全部偏好文件。 */
   static const char *const mobile_paths[] = {
    "/private/var/mobile",
    "/private/var/mobile/Library",
    "/private/var/mobile/Library/Preferences",
-   "/private/var/mobile/Library/Preferences/com.apple.Accessibility.plist",
-   "/private/var/mobile/Library/Preferences/com.apple.mobile.ldpair.plist",
   };
   for (unsigned i = 0; i < sizeof(mobile_paths) / sizeof(mobile_paths[0]); ++i) {
    if (copyout(mobile_paths[i], scratch, strlen(mobile_paths[i]) + 1)) continue;
    struct chown_args co = {.path = scratch, .uid = 501, .gid = 501};
    (void)chown(p, &co, &result);
   }
+  unsigned pfixed = sheng_fix_uid99_dir(p, scratch, "/private/var/mobile/Library/Preferences");
+  pfixed += sheng_fix_uid99_dir(p, scratch, "/private/var/mobile/Library/Preferences/ByHost");
+  printf("r11 prefs chown fixed=%u\n", pfixed);
  }
  return error;
 }

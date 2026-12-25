@@ -141,6 +141,8 @@ text_fixups = [
   "dyld_shared_cache_arm64.09,68db410,fc6fbaa9fa6701a9,c0035fd6fa6701a9",
   # assistivetouchd: _handleHomeButtonDispatch: 依赖 IOHIDResource(_homeButtonUserDevice)，重定向到 _sendButtonEvent:(0x3e8/0x3e9)
   "dyld_shared_cache_arm64.37,1a6f418,ff0303d1fd7b0ba9fdc30291088705f0,48000012297d80522201084b77690014",
+  # CoreImage: 无 OpenGL ES 时 +[CIContext(Internal) internalContextWithEAGLContext:options:] 在 CI::GLContext::init 处空函数指针崩溃（Settings 打开辅助功能时 MobileIcons 触发 sig11 PC=0），直接返回 nil
+  "dyld_shared_cache_arm64.07,a1640,ff4304d1e9230a6d,000080d2c0035fd6",
 ]
 kernel_args = [
   # "r11-skip-match=1",   # diagnostic only: skipping IOKit matching stalls the boot earlier (vm_set_redirections)

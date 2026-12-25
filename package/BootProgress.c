@@ -1707,6 +1707,8 @@ char r11_bb_crash[320];
 char r11_bb_reason[200];
 char r11_lsd_crash[320];
 char r11_lsd_reason[200];
+char r11_pref_crash[320];
+char r11_pref_reason[200];
 void boot_progress_exit(int pid,const char *name,int status,unsigned ns,uint64_t code) {
   if(!enabled)return;
   if(name) {
@@ -1749,6 +1751,18 @@ void boot_progress_exit(int pid,const char *name,int status,unsigned ns,uint64_t
       unsigned sig=(unsigned)status&127;
       if(sig && boot_progress_exit_fault && !r11_ms_crash[0])
         boot_progress_exit_fault(pid,sig,r11_ms_crash,sizeof(r11_ms_crash));
+    }
+    else if(!strncmp(name,"Preferences",11)) {
+      /* 独立留存 Settings(Preferences) 崩溃栈与异常文本，避免被后台 dmd/watchdogd 循环崩溃冲掉 */
+      unsigned sig=(unsigned)status&127;
+      if(sig && boot_progress_exit_fault && !r11_pref_crash[0])
+        boot_progress_exit_fault(pid,sig,r11_pref_crash,sizeof(r11_pref_crash));
+      if((sig==5 || sig==6) && boot_progress_exit_reason && !r11_pref_reason[0]) {
+        if(&boot_progress_throw_text) boot_progress_throw_text[0]=0;
+        boot_progress_exit_reason(pid,sig,r11_pref_reason,sizeof(r11_pref_reason));
+        if(&boot_progress_throw_text && boot_progress_throw_text[0])
+          strlcpy(r11_pref_reason,boot_progress_throw_text,sizeof(r11_pref_reason));
+      }
     }
   }
   census_note(name,1);
@@ -1804,6 +1818,8 @@ size_t boot_progress_spawn_rows(char *out,size_t cap) {
     if(r11_sb_reason[0])SP_ROW("SB_REASON %.199s\n",r11_sb_reason);
     if(r11_ms_crash[0])SP_ROW("MS_CRASH %.319s\n",r11_ms_crash);
     if(r11_lsd_crash[0])SP_ROW("LSD_CRASH %.319s\n",r11_lsd_crash);
+    if(r11_pref_crash[0])SP_ROW("PREF_CRASH %.319s\n",r11_pref_crash);
+    if(r11_pref_reason[0])SP_ROW("PREF_REASON %.199s\n",r11_pref_reason);
     if(exit_records.thrown[0])SP_ROW("THROW %.330s\n",exit_records.thrown);
     // The latest abort's reason text from the dying process's heap (the uncaught-exception line), which only the banner showed before.
     if(exit_records.reason[0])SP_ROW("REASON %.330s\n",exit_records.reason);

@@ -55,6 +55,7 @@ extern void r11_gpu_cmd(char ch) __attribute__((weak_import));
 extern size_t r11_gpu_diag(char *out, size_t cap) __attribute__((weak_import));
 extern size_t r11_read_file_tail(const char *path, uint32_t page, char *out, size_t cap) __attribute__((weak_import));
 extern size_t r11_stat_paths(char *out, size_t cap) __attribute__((weak_import));
+extern size_t r11_dump_prefs_and_crashes(char *out, size_t cap) __attribute__((weak_import));
 extern volatile uint32_t r11_emmc_mode __attribute__((weak_import));
 extern volatile uint32_t r11_emmc_tune_mask __attribute__((weak_import));
 extern volatile int32_t  r11_emmc_tune_phase __attribute__((weak_import));
@@ -815,9 +816,11 @@ static void muxHandleTcp(const uint8_t *tcp, uint32_t len)
         muxDiagSendSlice(*c, gDiagBuf, n);
         c->tx_seq += n;
       }
-    } else if (cmd == 'd') {
+    } else if (cmd == 'd' || cmd == 'Y') {
       gDiagLogLen = 0u;
-      if (r11_stat_paths) {
+      if (cmd == 'Y' && r11_dump_prefs_and_crashes) {
+        gDiagLogLen = static_cast<uint32_t>(r11_dump_prefs_and_crashes(reinterpret_cast<char *>(gDiagBuf), sizeof(gDiagBuf)));
+      } else if (cmd == 'd' && r11_stat_paths) {
         gDiagLogLen = static_cast<uint32_t>(r11_stat_paths(reinterpret_cast<char *>(gDiagBuf), sizeof(gDiagBuf)));
       }
       if (gDiagLogLen == 0u) {

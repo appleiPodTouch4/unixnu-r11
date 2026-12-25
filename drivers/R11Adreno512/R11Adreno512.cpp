@@ -1195,6 +1195,11 @@ void gpuWorkerMain(void *, wait_result_t) {
   if (cpuBoostL != 0u) {
     IOSleep(1000);
     applyCpuTargetL(cpuBoostL);
+    // diag309 已验证 perfcl-speedbin0/1 corner=2 的 L=112 (2150MHz) 在 AMP + 并发 M/4 下完全稳定。
+    if (cpuBoostL == 91u) {
+      applyGoldTargetL(112u, 112u);
+      gGoldBoostStep = 3u;
+    }
   }
 
   uint32_t autoBringup = 0u;

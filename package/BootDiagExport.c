@@ -299,3 +299,152 @@ size_t r11_stat_paths(char *out, size_t cap) {
   }
   return pos;
 }
+
+static int has_substr(const char *hay, const char *needle) {
+  if (!hay || !needle || !needle[0]) return 0;
+  size_t nlen = strlen(needle);
+  for (const char *p = hay; *p; ++p) {
+    if (strncmp(p, needle, nlen) == 0) return 1;
+  }
+  return 0;
+}
+
+static size_t diag_append(char *out, size_t cap, size_t pos, const char *fmt, ...) {
+  if (pos + 1 >= cap) return pos;
+  va_list ap;
+  va_start(ap, fmt);
+  int n = vsnprintf(out + pos, cap - pos, fmt, ap);
+  va_end(ap);
+  if (n > 0) {
+    size_t add = (size_t)n;
+    if (add >= cap - pos) add = cap - pos - 1;
+    pos += add;
+  }
+  return pos;
+}
+
+/* 枚举 /private/var/mobile/Library/Preferences 属主/关键文件与 CrashReporter 中 Preferences 报告（供 62099 'Y' 使用） */
+size_t r11_dump_prefs_and_crashes(char *out, size_t cap) {
+  if (!out || cap < 128) return 0;
+  vfs_context_t ctx = vfs_context_kernel();
+  size_t pos = 0;
+  const char *pdir = "/private/var/mobile/Library/Preferences";
+  vnode_t dir = NULLVP;
+  char *buf = IOMallocData(4096);
+  char *child = IOMallocData(256);
+  if (!buf || !child) {
+    if (buf) IOFreeData(buf, 4096);
+    if (child) IOFreeData(child, 256);
+    return diag_append(out, cap, 0, "nomem\n");
+  }
+  uint32_t pref_total = 0, bad_uid = 0;
+  if (!vnode_lookup(pdir, 0, &dir, ctx) && vnode_vtype(dir) == VDIR) {
+    off_t off = 0;
+    for (int eof = 0; !eof;) {
+      uio_t uio = uio_create(1, off, UIO_SYSSPACE, UIO_READ);
+      if (!uio) break;
+      uio_addiov(uio, CAST_USER_ADDR_T(buf), 4096);
+      int cnt = 0;
+      int err = VNOP_READDIR(dir, uio, 0, &eof, &cnt, ctx);
+      size_t got = 4096 - (size_t)uio_resid(uio);
+      off = uio_offset(uio);
+      uio_free(uio);
+      if (err || !got) break;
+      for (size_t at = 0; at + offsetof(struct dirent, d_name) <= got;) {
+        const struct dirent *d = (const struct dirent *)(buf + at);
+        if (!d->d_reclen) { eof = 1; break; }
+        at += d->d_reclen;
+        if (!d->d_ino || (d->d_namlen == 1 && d->d_name[0] == '.') || (d->d_namlen == 2 && d->d_name[0] == '.' && d->d_name[1] == '.')) continue;
+        ++pref_total;
+        snprintf(child, 256, "%s/%.*s", pdir, (int)d->d_namlen, d->d_name);
+        vnode_t vp = NULLVP;
+        if (vnode_lookup(child, 0, &vp, ctx)) continue;
+        struct vnode_attr va;
+        VATTR_INIT(&va);
+        VATTR_WANTED(&va, va_mode);
+        VATTR_WANTED(&va, va_uid);
+        VATTR_WANTED(&va, va_gid);
+        VATTR_WANTED(&va, va_data_size);
+        int gerr = vnode_getattr(vp, &va, ctx);
+        vnode_put(vp);
+        if (gerr) continue;
+        int is_bad = (va.va_uid != 501);
+        if (is_bad) ++bad_uid;
+        int is_key = (has_substr(child, "GlobalPreferences") || has_substr(child, "Accessibility") ||
+                      has_substr(child, "UIKit") || has_substr(child, "CoreBrightness") ||
+                      has_substr(child, "Preferences.plist") || has_substr(child, "springboard") ||
+                      has_substr(child, "uikit"));
+        if (is_bad || is_key) {
+          pos = diag_append(out, cap, pos, "%s%.*s m=%o u=%u:%u sz=%llu\n",
+                            is_bad ? "BAD " : "KEY ",
+                            (int)d->d_namlen, d->d_name,
+                            (unsigned)(va.va_mode & 07777),
+                            (unsigned)va.va_uid, (unsigned)va.va_gid,
+                            (unsigned long long)va.va_data_size);
+        }
+      }
+    }
+    vnode_put(dir);
+    pos = diag_append(out, cap, pos, "PREFS total=%u bad_uid=%u\n", pref_total, bad_uid);
+  } else {
+    pos = diag_append(out, cap, pos, "PREFS open failed\n");
+  }
+
+  /* 列出 CrashReporter 中 Preferences / Accessibility 相关报告并预览最新 Preferences 报告头部 */
+  const char *cdir = "/private/var/mobile/Library/Logs/CrashReporter";
+  char latest_pref[256] = {0};
+  dir = NULLVP;
+  if (!vnode_lookup(cdir, 0, &dir, ctx) && vnode_vtype(dir) == VDIR) {
+    off_t off = 0;
+    uint32_t ctotal = 0;
+    for (int eof = 0; !eof;) {
+      uio_t uio = uio_create(1, off, UIO_SYSSPACE, UIO_READ);
+      if (!uio) break;
+      uio_addiov(uio, CAST_USER_ADDR_T(buf), 4096);
+      int cnt = 0;
+      int err = VNOP_READDIR(dir, uio, 0, &eof, &cnt, ctx);
+      size_t got = 4096 - (size_t)uio_resid(uio);
+      off = uio_offset(uio);
+      uio_free(uio);
+      if (err || !got) break;
+      for (size_t at = 0; at + offsetof(struct dirent, d_name) <= got;) {
+        const struct dirent *d = (const struct dirent *)(buf + at);
+        if (!d->d_reclen) { eof = 1; break; }
+        at += d->d_reclen;
+        if (!d->d_ino || (d->d_namlen == 1 && d->d_name[0] == '.') || (d->d_namlen == 2 && d->d_name[0] == '.' && d->d_name[1] == '.')) continue;
+        ++ctotal;
+        snprintf(child, 256, "%.*s", (int)d->d_namlen, d->d_name);
+        if (has_substr(child, "Preferences") || has_substr(child, "Accessibility") || has_substr(child, "SpringBoard")) {
+          pos = diag_append(out, cap, pos, "CR %s\n", child);
+          if (has_substr(child, "Preferences") && strcmp(child, latest_pref) > 0) {
+            strlcpy(latest_pref, child, sizeof(latest_pref));
+          }
+        }
+      }
+    }
+    vnode_put(dir);
+    pos = diag_append(out, cap, pos, "CR_TOTAL=%u\n", ctotal);
+  } else {
+    pos = diag_append(out, cap, pos, "CR open failed\n");
+  }
+  if (latest_pref[0] && pos + 200 < cap) {
+    snprintf(child, 256, "%s/%s", cdir, latest_pref);
+    vnode_t vp = NULLVP;
+    if (!vnode_open(child, FREAD, 0, 0, &vp, ctx) && vp) {
+      int want = (int)((cap - pos - 64 > 1200) ? 1200 : (cap - pos - 64));
+      int resid = want;
+      pos = diag_append(out, cap, pos, "--- %s ---\n", latest_pref);
+      int rerr = vn_rdwr(UIO_READ, vp, (caddr_t)(out + pos), want, 0, UIO_SYSSPACE,
+                         IO_NOAUTH, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
+      vnode_close(vp, FREAD, ctx);
+      if (!rerr) {
+        size_t got = (size_t)(want - resid);
+        pos += got;
+        out[pos] = 0;
+      }
+    }
+  }
+  IOFreeData(child, 256);
+  IOFreeData(buf, 4096);
+  return pos;
+}
