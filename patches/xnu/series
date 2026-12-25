@@ -264,3 +264,6 @@ zzz-r11-watchdog-policy.patch
 # Fix SDM660 Kryo 260 dc zva Alignment Fault (backboardd SIGBUS on WCOMB/IOSurface).
 zzz-dczva-fix.patch
 
+# Minimal VFS helpers and bindfs kernel-call mode for Stage B4 NativeAdrenoMetal.bundle staging.
+zzz-gpu-bindfs.patch
+

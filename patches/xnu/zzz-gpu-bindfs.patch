@@ -1,0 +1,111 @@
+--- a/bsd/miscfs/bindfs/bind_vfsops.c
++++ b/bsd/miscfs/bindfs/bind_vfsops.c
+@@ -150,8 +150,14 @@
+ 	/*
+ 	 * Get argument
+ 	 */
+-	error = copyinstr(user_data, data, MAXPATHLEN - 1, &count);
++	if (native_bindfs_boot_mount == 2) {
++		strlcpy(data, (const char *)(uintptr_t)user_data, MAXPATHLEN);
++		count = strlen(data) + 1;
++		error = 0;
++	} else {
++		error = copyinstr(user_data, data, MAXPATHLEN - 1, &count);
++	}
+ 	if (error) {
+ 		BINDFSERROR("error copying data from user %d\n", error);
+ 		goto error;
+ 	}
+@@ -215,5 +221,8 @@
+ 	uint64_t lowerflags = vfs_flags(vnode_mount(lowerrootvp)) & (MNT_LOCAL | MNT_QUARANTINE | MNT_IGNORE_OWNERSHIP | MNT_NOEXEC);
+ 
++	if (native_bindfs_boot_mount == 2) {
++		lowerflags &= ~((uint64_t)MNT_NOEXEC | (uint64_t)MNT_QUARANTINE);
++	}
+ 	if (lowerflags) {
+ 		flags |= lowerflags;
+ 	}
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -14674,7 +14674,81 @@
+ #endif /* CONFIG_MNT_ROOTSNAP */
+ 	default:
+ 		error = ENOSYS;
+ 	}
+ 
+ 	return error;
+ }
++
++extern volatile int native_bindfs_boot_mount;
++
++int r11_vfs_path_writable(const char *path);
++int r11_vfs_path_writable(const char *path)
++{
++	vnode_t vp = NULLVP;
++	vfs_context_t ctx = vfs_context_kernel();
++	if (vnode_lookup(path, 0, &vp, ctx) != 0) {
++		return 0;
++	}
++	int writable = ((vfs_flags(vnode_mount(vp)) & MNT_RDONLY) == 0) ? 1 : 0;
++	vnode_put(vp);
++	return writable;
++}
++
++int r11_vfs_path_exists(const char *path);
++int r11_vfs_path_exists(const char *path)
++{
++	vnode_t vp = NULLVP;
++	if (vnode_lookup(path, 0, &vp, vfs_context_kernel()) != 0) {
++		return 0;
++	}
++	vnode_put(vp);
++	return 1;
++}
++
++int r11_vfs_mkdir(const char *path, uint32_t mode);
++int r11_vfs_mkdir(const char *path, uint32_t mode)
++{
++	struct vnode_attr va;
++	VATTR_INIT(&va);
++	VATTR_SET(&va, va_mode, (mode_t)(mode & 07777u));
++	return mkdir1at(vfs_context_kernel(), CAST_USER_ADDR_T(path), &va, AT_FDCWD, UIO_SYSSPACE);
++}
++
++int r11_vfs_write_file(const char *path, const void *data, size_t size, uint32_t mode);
++int r11_vfs_write_file(const char *path, const void *data, size_t size, uint32_t mode)
++{
++	vnode_t vp = NULLVP;
++	vfs_context_t ctx = vfs_context_kernel();
++	int error = vnode_open(path, O_CREAT | O_TRUNC | FWRITE | O_NOFOLLOW, (int)(mode & 07777u), 0, &vp, ctx);
++	if (error) {
++		return error;
++	}
++	int resid = 0;
++	error = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)data, (int)size, 0,
++	    UIO_SYSSPACE, IO_NOAUTH | IO_UNIT, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++	if (!error && resid) {
++		error = EIO;
++	}
++	if (!error) {
++		struct vnode_attr va;
++		VATTR_INIT(&va);
++		VATTR_SET(&va, va_mode, (mode_t)(mode & 07777u));
++		error = vnode_setattr(vp, &va, ctx);
++	}
++	if (!error) {
++		error = VNOP_FSYNC(vp, MNT_WAIT, ctx);
++	}
++	int close_error = vnode_close(vp, FWRITE, ctx);
++	return error ? error : close_error;
++}
++
++int r11_vfs_mount_bindfs(const char *src, const char *dst);
++int r11_vfs_mount_bindfs(const char *src, const char *dst)
++{
++	int err;
++	native_bindfs_boot_mount = 2;
++	err = kernel_mount("bindfs", NULLVP, NULLVP, dst,
++	    (void *)(uintptr_t)src, 0, MNT_RDONLY | MNT_UNION, 0, vfs_context_kernel());
++	native_bindfs_boot_mount = 0;
++	return err;
++}

@@ -24,6 +24,7 @@ OUT.mkdir(parents=True, exist_ok=True)
 RECORD = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'
 MACHO_COPY = BOARD / 'scripts/macho-object-copy.py'
 GEN_FW = BOARD / 'scripts/gen-r11-a512-fw.py'
+GEN_METAL = BOARD / 'scripts/gen-r11-metal-plugin.py'
 
 
 def run(cmd):
@@ -71,6 +72,14 @@ def main():
         return
     fw_hdr = OUT / 'R11A512Fw.h'
     run([sys.executable, GEN_FW, '--fw-dir', FW_DIR, '--output', fw_hdr])
+    metal_hdr = OUT / 'R11MetalPluginBlob.h'
+    run([
+        sys.executable, GEN_METAL,
+        '--src', GPU_DIR / 'NativeAdrenoMetalB4.mm',
+        '--include-dir', GPU_DIR,
+        '--out-dir', OUT / 'metal-b4',
+        '--header', metal_hdr,
+    ])
 
     record = json.loads(RECORD.read_text().strip().rstrip(','))
     raw_obj = OUT / 'R11Adreno512.o'

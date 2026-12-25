@@ -906,7 +906,7 @@ static void muxHandleTcp(const uint8_t *tcp, uint32_t len)
         c->tx_seq += n;
       }
     } else if (cmd == '1' || cmd == '2' || cmd == 'Z' || cmd == 'B' || cmd == 'G' ||
-               cmd == 'M' || cmd == 'h' || cmd == 'C') {
+               cmd == 'M' || cmd == '4' || cmd == 'h' || cmd == 'C') {
       /* 分阶段触发 Adreno 512 点亮、HW 2D Blit(B)、KMD 3D 自测(M)、CPU 频率采样(C)与 GPU 线程 Home 测试(h) */
       if (r11_gpu_cmd) {
         r11_gpu_cmd(static_cast<char>(cmd));

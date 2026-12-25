@@ -250,6 +250,7 @@ volatile uint64_t gKmdCompletedFence = 0;
 static constexpr size_t kGpuLogCap = 2048u;
 char gGpuLog[kGpuLogCap];
 size_t gGpuLogLen = 0;
+volatile uint32_t gGpuLogLock = 0u;
 
 void gpuLog(const char *fmt, ...) {
   char line[256];
@@ -261,6 +262,9 @@ void gpuLog(const char *fmt, ...) {
   size_t len = static_cast<size_t>(n);
   if (len >= sizeof(line)) len = sizeof(line) - 1u;
   IOLog("%s", line);
+  while (__atomic_exchange_n(&gGpuLogLock, 1u, __ATOMIC_ACQUIRE) != 0u) {
+    __asm__ volatile("yield" ::: "memory");
+  }
   if (gGpuLogLen + len + 1u > kGpuLogCap) {
     const size_t drop = (len + 512u < gGpuLogLen) ? (len + 512u) : gGpuLogLen;
     if (drop < gGpuLogLen) {
@@ -273,6 +277,7 @@ void gpuLog(const char *fmt, ...) {
   memcpy(gGpuLog + gGpuLogLen, line, len);
   gGpuLogLen += len;
   gGpuLog[gGpuLogLen] = '\0';
+  __atomic_store_n(&gGpuLogLock, 0u, __ATOMIC_RELEASE);
 }
 
 inline void dcacheClean(const void *ptr, size_t len) {
@@ -1042,6 +1047,8 @@ void gpuWorkerMain(void *, wait_result_t) {
         r11_gpu_kmd_run_selftest();
         r11_gpu_kmd_run_3d_selftest();
         r11_gpu_kmd_run_b3_selftest();
+      } else if (cmd == '4') {
+        r11_gpu_b4_mount();
       } else if (cmd == 'H' || cmd == 'h') {
         if (wayne_hid_key) {
           wayne_hid_key(3, 1);
@@ -1119,6 +1126,7 @@ extern "C" size_t r11_gpu_diag(char *out, size_t cap) {
       "cp rptr=%u->%u/%u fence=%08x,%08x wait=%uus scm(sup=%lld init=%lld mem=%lld auth=%lld)\n"
       "blit ok=%u matched=%u/4096 bad=%u wait=%uus\n"
       "kmd pub=%u ib=%u/%uus 3d=%u(%u/%u,%uus) b3=(a=%u s=%u,%uus) prop=%u plug=%u fop=%u last=%s\n"
+      "b4 mnt=%u err=%d marks=%u last=0x%04x rep=%u msg=\"%s\"\n"
       "fb map=%u phys=%08llx %ux%u pitch=%u\n"
       "scanout en=%u ok=%u fb=%u last=%uus avg=%uus dc=%uus gpu=%uus copy_n=%llu copy_avg=%lluus err=%u cache=%u/%u src=%ux%u p=%u\n"
       "---log---\n%s",
@@ -1144,6 +1152,8 @@ extern "C" size_t r11_gpu_diag(char *out, size_t cap) {
       gGpuTel.b3_accel_ok, gGpuTel.b3_surf_3d_ok, gGpuTel.b3_surf_3d_us,
       gGpuTel.metal_prop_reads, gGpuTel.metal_plugin_reads, gGpuTel.metal_foreign_opens,
       gGpuTel.metal_last_reader[0] ? const_cast<const char *>(gGpuTel.metal_last_reader) : "-",
+      gGpuTel.b4_mounted, gGpuTel.b4_mount_err, gGpuTel.b4_marks, gGpuTel.b4_last_mark,
+      gGpuTel.b4_reports, gGpuTel.b4_report[0] ? const_cast<const char *>(gGpuTel.b4_report) : "-",
       gGpuTel.fb_mapped, static_cast<unsigned long long>(gGpuTel.fb_phys),
       gGpuTel.fb_w, gGpuTel.fb_h, gGpuTel.fb_pitch,
       gGpuTel.scanout_enabled, gGpuTel.scanout_frames, gGpuTel.scanout_fallbacks,
@@ -1617,6 +1627,23 @@ extern "C" void r11_gpu_note_b3_stats(uint32_t accelOk, uint32_t surf3dOk, uint3
       if (c == '\0') break;
     }
     gGpuTel.metal_last_reader[15] = '\0';
+  }
+}
+
+extern "C" void r11_gpu_note_b4_stats(uint32_t mounted, int32_t mountErr, uint32_t marks,
+                                        uint32_t lastMark, uint32_t reports, const char *report) {
+  gGpuTel.b4_mounted   = mounted;
+  gGpuTel.b4_mount_err = mountErr;
+  gGpuTel.b4_marks     = marks;
+  gGpuTel.b4_last_mark = lastMark;
+  gGpuTel.b4_reports   = reports;
+  if (report) {
+    for (uint32_t i = 0; i < 63u; ++i) {
+      const char c = report[i];
+      gGpuTel.b4_report[i] = c;
+      if (c == '\0') break;
+    }
+    gGpuTel.b4_report[63] = '\0';
   }
 }
 

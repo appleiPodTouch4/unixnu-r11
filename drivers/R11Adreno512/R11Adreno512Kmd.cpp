@@ -27,9 +27,15 @@
 #include "R11Adreno512.h"
 #include <stdarg.h>
 #include "NativeAdrenoABI.h"
+#include "R11MetalPluginBlob.h"
 
 extern "C" void proc_selfname(char *, int);
 extern "C" kmod_info_t g_kernel_kmod_info;
+extern "C" int  r11_vfs_path_writable(const char *path);
+extern "C" int  r11_vfs_mkdir(const char *path, uint32_t mode);
+extern "C" int  r11_vfs_write_file(const char *path, const void *data, size_t size, uint32_t mode);
+extern "C" int  r11_vfs_mount_bindfs(const char *src, const char *dst);
+extern "C" int  r11_vfs_path_exists(const char *path);
 
 namespace {
 
@@ -164,6 +170,13 @@ static void syncTelemetryLocked() {
       gKmd.metalPluginReads,
       gKmd.metalForeignOpens,
       gKmd.metalLastReader);
+  r11_gpu_note_b4_stats(
+      gKmd.b4BundleMounted,
+      gKmd.b4MountErr,
+      gKmd.b4UserMarks,
+      gKmd.b4UserLastMark,
+      gKmd.b4UserReports,
+      gKmd.b4UserReport);
 }
 
 static void noteAcceleratorPropertyRead(const char *key) {
@@ -935,6 +948,7 @@ IOReturn AGXDeviceUserClient::dispatchAbi(uint32_t method, const void *inBuf, si
       syncTelemetryLocked();
       IOLockUnlock(gKmd.lock);
       IOLog("[gpu-b4] USER_META (#%u proc='%s'): %s\n", repNum, fProcName, safeText);
+      r11_gpu_log("[gpu-b4] META #%u proc=%s: %s\n", repNum, fProcName, safeText);
       return kIOReturnSuccess;
     }
 
@@ -1045,6 +1059,9 @@ IOReturn AGXDeviceUserClient::clientClose(void) {
   }
   IOLockUnlock(gKmd.lock);
 
+  if (!fKernel) {
+    r11_gpu_log("[gpu-b4] clientClose proc=%s\n", fProcName);
+  }
   if (!isInactive()) terminate();
   return kIOReturnSuccess;
 }
@@ -1086,6 +1103,7 @@ IOReturn AGXAccelerator::newUserClient(task_t owningTask, void *securityID, UInt
     proc_selfname(who, sizeof(who));
     if (n <= 24u) {
       IOLog("[gpu-b4] MARK #%u proc='%s' code=0x%04x\n", n, who, code);
+      r11_gpu_log("[gpu-b4] MARK #%u proc=%s code=0x%04x\n", n, who, code);
     }
     IOLockLock(gKmd.lock);
     syncTelemetryLocked();
@@ -2120,6 +2138,62 @@ extern "C" void r11_gpu_kmd_run_b3_selftest(void) {
 
 extern "C" void r11_gpu_kmd_static_init(void) __asm__("__GLOBAL__sub_I_R11Adreno512Kmd.cpp");
 static uint32_t gKmdStaticInited = 0u;
+static void metalBundleStageWorker(void *, wait_result_t) {
+  // 等待 /private/var/tmp 可写后再写入 bundle 并通过 bindfs 叠加到 /System/Library/Extensions。
+  for (uint32_t tries = 0u; tries < 600u; ++tries) {
+    if (r11_vfs_path_writable("/private/var/tmp") != 0) break;
+    IOSleep(250);
+  }
+  if (r11_vfs_path_writable("/private/var/tmp") == 0) {
+    r11_gpu_log("[gpu-b4] TIMEOUT waiting for writable /private/var/tmp");
+    IOLog("[gpu-b4] TIMEOUT waiting for writable /private/var/tmp\n");
+    return;
+  }
+
+  int rc = r11_vfs_mkdir("/private/var/tmp/ngpu", 0755u);
+  if (rc != 0 && rc != 17 /* EEXIST */) {
+    r11_gpu_log("[gpu-b4] FAIL mkdir ngpu rc=%d", rc);
+    IOLockLock(gKmd.lock); gKmd.b4MountErr = rc; syncTelemetryLocked(); IOLockUnlock(gKmd.lock);
+    return;
+  }
+  rc = r11_vfs_mkdir("/private/var/tmp/ngpu/NativeAdrenoMetal.bundle", 0755u);
+  if (rc != 0 && rc != 17 /* EEXIST */) {
+    r11_gpu_log("[gpu-b4] FAIL mkdir bundle rc=%d", rc);
+    IOLockLock(gKmd.lock); gKmd.b4MountErr = rc; syncTelemetryLocked(); IOLockUnlock(gKmd.lock);
+    return;
+  }
+  rc = r11_vfs_write_file("/private/var/tmp/ngpu/NativeAdrenoMetal.bundle/Info.plist",
+                          kNativeAdrenoMetalPlist, sizeof(kNativeAdrenoMetalPlist), 0644u);
+  if (rc != 0) {
+    r11_gpu_log("[gpu-b4] FAIL write Info.plist rc=%d", rc);
+    IOLockLock(gKmd.lock); gKmd.b4MountErr = rc; syncTelemetryLocked(); IOLockUnlock(gKmd.lock);
+    return;
+  }
+  rc = r11_vfs_write_file("/private/var/tmp/ngpu/NativeAdrenoMetal.bundle/NativeAdrenoMetal",
+                          kNativeAdrenoMetalBin, sizeof(kNativeAdrenoMetalBin), 0755u);
+  if (rc != 0) {
+    r11_gpu_log("[gpu-b4] FAIL write NativeAdrenoMetal rc=%d", rc);
+    IOLockLock(gKmd.lock); gKmd.b4MountErr = rc; syncTelemetryLocked(); IOLockUnlock(gKmd.lock);
+    return;
+  }
+  rc = r11_vfs_mount_bindfs("/private/var/tmp/ngpu", "/System/Library/Extensions");
+  const int agxVis = r11_vfs_path_exists("/System/Library/Extensions/AGXMetalA11.bundle");
+  const int ownVis = r11_vfs_path_exists("/System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal");
+
+  IOLockLock(gKmd.lock);
+  gKmd.b4MountErr      = rc;
+  gKmd.b4BundleMounted = (rc == 0 && agxVis != 0 && ownVis != 0) ? 1u : 0u;
+  syncTelemetryLocked();
+  IOLockUnlock(gKmd.lock);
+
+  r11_gpu_log("[gpu-b4] %s rc=%d agx11=%d own=%d bin=%zuB\n",
+              (rc == 0 && agxVis && ownVis) ? "PASS_BUNDLE_MOUNT" : "FAIL_BUNDLE_MOUNT",
+              rc, agxVis, ownVis, sizeof(kNativeAdrenoMetalBin));
+  IOLog("[gpu-b4] %s bindfs(/private/var/tmp/ngpu -> /System/Library/Extensions) rc=%d agx11=%d own=%d bin=%zuB\n",
+        (rc == 0 && agxVis && ownVis) ? "PASS_BUNDLE_MOUNT" : "FAIL_BUNDLE_MOUNT",
+        rc, agxVis, ownVis, sizeof(kNativeAdrenoMetalBin));
+}
+
 extern "C" void r11_gpu_kmd_publish(void) {
   if (__atomic_exchange_n(&gKmdStaticInited, 1u, __ATOMIC_ACQ_REL) == 0u) {
     // 使用 preModLoad/postModLoad 注册 OSMetaClass 到 sAllClassesDict，
@@ -2174,5 +2248,22 @@ extern "C" void r11_gpu_kmd_publish(void) {
   r11_gpu_kmd_run_3d_selftest();
   r11_gpu_kmd_run_b3_selftest();
 
-  /* Stage 4 bundle bindfs staging deferred until Stage 3 verified */
+  /* Stage B4 改为通过 USB 命令 '4' 单独触发，便于隔离排查 KMD 与 bindfs 阶段。 */
+}
+
+static uint32_t gB4MountStarted = 0u;
+extern "C" void r11_gpu_b4_mount(void) {
+  if (!gKmd.published) {
+    r11_gpu_log("[gpu-b4] KMD not published yet\n");
+    return;
+  }
+  if (__atomic_exchange_n(&gB4MountStarted, 1u, __ATOMIC_ACQ_REL) != 0u) {
+    r11_gpu_log("[gpu-b4] bundle mount already started\n");
+    return;
+  }
+  thread_t th = THREAD_NULL;
+  if (kernel_thread_start(&metalBundleStageWorker, nullptr, &th) == KERN_SUCCESS && th != THREAD_NULL) {
+    thread_set_thread_name(th, "r11-b4-bundle");
+    thread_deallocate(th);
+  }
 }

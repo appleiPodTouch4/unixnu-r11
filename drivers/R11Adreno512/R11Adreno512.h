@@ -104,6 +104,12 @@ struct R11GpuTelemetry {
   uint32_t metal_plugin_reads;
   uint32_t metal_foreign_opens;
   char     metal_last_reader[16];
+  uint32_t b4_mounted;
+  int32_t  b4_mount_err;
+  uint32_t b4_marks;
+  uint32_t b4_last_mark;
+  uint32_t b4_reports;
+  char     b4_report[64];
 };
 
 void     r11_gpu_start(void);
@@ -127,11 +133,14 @@ void     r11_gpu_note_3d_stats(uint32_t ok, uint32_t inside, uint32_t outside, u
 void     r11_gpu_note_b3_stats(uint32_t accelOk, uint32_t surf3dOk, uint32_t surf3dUs,
                                uint32_t propReads, uint32_t pluginReads, uint32_t foreignOpens,
                                const char *lastReader);
+void     r11_gpu_note_b4_stats(uint32_t mounted, int32_t mountErr, uint32_t marks,
+                               uint32_t lastMark, uint32_t reports, const char *report);
 void     r11_gpu_dump_hang_state(char *buf, uint32_t len);
 void     r11_gpu_kmd_publish(void);
 void     r11_gpu_kmd_run_selftest(void);
 void     r11_gpu_kmd_run_3d_selftest(void);
 void     r11_gpu_kmd_run_b3_selftest(void);
+void     r11_gpu_b4_mount(void);
 
 #ifdef __cplusplus
 }
