@@ -1042,7 +1042,7 @@ void gpuWorkerMain(void *, wait_result_t) {
         r11_gpu_kmd_run_selftest();
         r11_gpu_kmd_run_3d_selftest();
         r11_gpu_kmd_run_b3_selftest();
-      } else if (cmd == 'H') {
+      } else if (cmd == 'H' || cmd == 'h') {
         if (wayne_hid_key) {
           wayne_hid_key(3, 1);
           IOSleep(80);
@@ -1061,7 +1061,7 @@ void gpuWorkerMain(void *, wait_result_t) {
           runStage2SmmuAndFence();
         } else if (cmd == 'Z') {
           runStageZapAndClk();
-        } else if (cmd == 'E') {
+        } else if (cmd == 'E' || cmd == 'B') {
           runStageBlitProof();
         } else if (cmd == 'G') {
           const uint32_t next = (__atomic_load_n(&gScanoutEnabled, __ATOMIC_RELAXED) == 0u) ? 1u : 0u;

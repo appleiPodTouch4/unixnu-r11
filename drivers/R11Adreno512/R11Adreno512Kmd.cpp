@@ -14,9 +14,11 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOPlatformExpert.h>
+#include <libkern/c++/OSMetaClass.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
+#include <mach/kmod.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <sys/proc.h>
@@ -27,6 +29,7 @@
 #include "NativeAdrenoABI.h"
 
 extern "C" void proc_selfname(char *, int);
+extern "C" kmod_info_t g_kernel_kmod_info;
 
 namespace {
 
@@ -1767,7 +1770,10 @@ extern "C" void r11_gpu_kmd_run_b3_selftest(void) {
       kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared, kSurfBytes, 4096ULL);
   if (!accelOk || !surfDesc) {
     if (surfDesc) surfDesc->release();
-    snprintf(buf, sizeof(buf), "\r\n[gpu-b3] FAIL accelOk=%d surfDesc=%p\r\n", accelOk ? 1 : 0, surfDesc);
+    snprintf(buf, sizeof(buf),
+             "\r\n[gpu-b3] FAIL accelOk=%d (es=%d agx=%d mes=%d magx=%d plug=%d frc=%08x) surfDesc=%p\r\n",
+             accelOk ? 1 : 0, asAccelEs ? 1 : 0, asAgx ? 1 : 0, metaEs ? 1 : 0, metaAgx ? 1 : 0,
+             pluginOk ? 1 : 0, static_cast<uint32_t>(foreignRc), surfDesc);
     kmdUsbPrint(buf);
     return;
   }
@@ -2116,7 +2122,24 @@ extern "C" void r11_gpu_kmd_static_init(void) __asm__("__GLOBAL__sub_I_R11Adreno
 static uint32_t gKmdStaticInited = 0u;
 extern "C" void r11_gpu_kmd_publish(void) {
   if (__atomic_exchange_n(&gKmdStaticInited, 1u, __ATOMIC_ACQ_REL) == 0u) {
+    // 使用 preModLoad/postModLoad 注册 OSMetaClass 到 sAllClassesDict，
+    // 确保 metaCast() 与 userspace IOServiceMatching() 能查到加速器和 UserClient 类。
+    void *loadHandle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+    if (!loadHandle) {
+      kmdUsbPrint("\r\n[gpu-kmd] OSMetaClass preModLoad failed\r\n");
+      IOLog("[gpu-kmd] OSMetaClass preModLoad failed\n");
+      return;
+    }
     r11_gpu_kmd_static_init();
+    const OSReturn mr = OSMetaClass::postModLoad(loadHandle);
+    char mBuf[96];
+    snprintf(mBuf, sizeof(mBuf), "\r\n[gpu-kmd] OSMetaClass postModLoad rc=%08x\r\n",
+             static_cast<uint32_t>(mr));
+    kmdUsbPrint(mBuf);
+    IOLog("%s", mBuf + 2);
+    if (mr != 0) {
+      return;
+    }
   }
   if (gKmd.published) return;
   gKmd.lock = IOLockAlloc();
