@@ -868,7 +868,11 @@ bool ArmCpu::finishSecondary (void)
   info.phys_id = static_cast<uint32_t> (affinity);
   info.log_id = logicalId;
   info.cluster_id = static_cast<uint32_t> (ml_get_cluster_number (static_cast<uint32_t> (affinity)));
-  info.cluster_type = ml_get_boot_cluster_type ();
+  // AMP 双簇下按 ADT 拓扑为每个从核填写真实的 E/P 簇类型，而非沿用 boot CPU 的 E 类型。
+  const ml_topology_info_t *topo = ml_get_topology_info ();
+  info.cluster_type = (topo != nullptr && topo->cpus != nullptr && logicalId < topo->num_cpus)
+      ? topo->cpus[logicalId].cluster_type
+      : ml_get_boot_cluster_type ();
   perfmon_interrupt_handler_func pmi = nullptr;
   kern_return_t status = ml_processor_register (&info, &machProcessor, &ipi_handler, &pmi);
   if (status != KERN_SUCCESS) { armcpu_smp_fail[logicalId] = 4; return false; }

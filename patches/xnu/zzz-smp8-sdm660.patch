@@ -1,13 +1,15 @@
 --- a/pexpert/pexpert/arm64/board_config.h
 +++ b/pexpert/pexpert/arm64/board_config.h
-@@ -91,8 +91,9 @@
+@@ -91,8 +91,10 @@
  #include <pexpert/arm64/BCM2837.h>
  
  #define MAX_L2_CLINE                   6
 -#define MAX_CPUS                       4
+-#define MAX_CPU_CLUSTERS               1
 +#define MAX_CPUS                       8
- #define MAX_CPU_CLUSTERS               1
++#define MAX_CPU_CLUSTERS               2
 +#define MAX_CPU_CLUSTER_PHY_ID         1
++#define __ARM_AMP__                    1
  
  #define CORE_NCTRS                     8 /* Placeholder; KPC is not enabled for this target */
  #endif  /* ARM64_BOARD_CONFIG_BCM2837 */

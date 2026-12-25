@@ -232,6 +232,8 @@ volatile uint32_t gGpuHwReady = 0;
 volatile uint32_t gScanoutEnabled = 0; // 默认关闭，经 'G' 手动验证或 r11-scanout=1 开启
 volatile uint32_t gScanoutPaused = 0;  // KMD 3D 自测期间暂避，避免与 2D Blit 抢 Ring0
 volatile uint32_t gLastScanoutMpidr = 0;
+volatile uint32_t gScanoutSilverCnt = 0;
+volatile uint32_t gScanoutGoldCnt = 0;
 uint64_t gFbPhys = 0;
 uint32_t gFbWidth = 0;
 uint32_t gFbHeight = 0;
@@ -370,6 +372,7 @@ void readCpuClocks() {
 }
 
 static uint32_t gCpuBoostStep = 0u;
+static uint32_t gGoldBoostStep = 0u;
 
 // 只读探测 Silver/Gold PLL、RCG 与 APM 状态，避免在未知电压档位下盲超。
 static void runCmdO_CpuClkProbe() {
@@ -402,13 +405,13 @@ static void runCmdO_CpuClkProbe() {
          gMode, gL, (gL * 192u) / 10u, gUsr, gSt, gCmd, gCfg, aSm, aSs, aGm, aGs);
 }
 
-static void applyCpuTargetL(uint32_t targetL) {
-  if (targetL < 58u || targetL > 91u) {
-    gpuLog("[r11-clk] refuse targetL=%u (safe range 58..91)\n", targetL);
+static void applyGoldTargetL(uint32_t targetL, uint32_t maxL) {
+  if (targetL < 58u || targetL > maxL) {
+    gpuLog("[r11-clk] refuse G targetL=%u (safe range 58..%u)\n", targetL, maxL);
     return;
   }
 
-  MmioRegion gPll, gRcg, sPll;
+  MmioRegion gPll, gRcg;
   if (gPll.open(0x17816000ULL, 0x1000ULL) && gRcg.open(0x17811000ULL, 0x1000ULL)) {
     const uint32_t gMode = gPll.rd(0x0);
     const uint32_t curL  = gPll.rd(0x4) & 0xffu;
@@ -443,7 +446,16 @@ static void applyCpuTargetL(uint32_t targetL) {
   if (gPll.desc) gPll.desc->release();
   if (gRcg.map) gRcg.map->release();
   if (gRcg.desc) gRcg.desc->release();
+}
 
+static void applySilverTargetL(uint32_t targetL) {
+  // SDM660 pwrcl-speedbin0/1: L=91 (1747MHz) 为 corner=2 安全上限。
+  if (targetL < 58u || targetL > 91u) {
+    gpuLog("[r11-clk] refuse S targetL=%u (safe range 58..91)\n", targetL);
+    return;
+  }
+
+  MmioRegion sPll;
   if (sPll.open(0x17916000ULL, 0x1000ULL)) {
     const uint32_t curL = sPll.rd(0x4) & 0xffu;
     uint32_t l = curL;
@@ -461,7 +473,15 @@ static void applyCpuTargetL(uint32_t targetL) {
   } else {
     gpuLog("[r11-clk] FAIL map silverPll\n");
   }
+}
 
+static void applyCpuTargetL(uint32_t targetL) {
+  if (targetL < 58u || targetL > 91u) {
+    gpuLog("[r11-clk] refuse targetL=%u (safe range 58..91)\n", targetL);
+    return;
+  }
+  applyGoldTargetL(targetL, 91u);
+  applySilverTargetL(targetL);
   gGpuTel.cpu_mhz = measureCpuMhz();
   gpuLog("[r11-clk] targetL=%u done mhz=%u\n", targetL, gGpuTel.cpu_mhz);
 }
@@ -476,6 +496,24 @@ static void runCmdP_CpuBoostStep() {
   }
   const uint32_t targetL = kSteps[gCpuBoostStep++];
   applyCpuTargetL(targetL);
+}
+
+// 手动分步测试 Gold 大核独立升频（保持 Silver 在 1747MHz）：
+// perfcl-speedbin0/1 中 L=102(1958MHz)/L=112(2150MHz) 均为 corner=2。
+static void runCmdV_GoldBoostStep() {
+  static constexpr uint32_t kGoldSteps[3] = { 96u, 102u, 112u };
+  if (gGoldBoostStep >= 3u) {
+    gpuLog("[r11-clk] G boost cap reached (step=%u)\n", gGoldBoostStep);
+    runCmdO_CpuClkProbe();
+    return;
+  }
+  const uint32_t targetL = kGoldSteps[gGoldBoostStep++];
+  applyGoldTargetL(targetL, 112u);
+  uint64_t mp = 0;
+  __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mp));
+  gGpuTel.cpu_mhz = measureCpuMhz();
+  gpuLog("[r11-clk] G targetL=%u done worker_mhz=%u mp=%x\n",
+         targetL, gGpuTel.cpu_mhz, static_cast<uint32_t>(mp & 0xffffULL));
 }
 
 inline uint32_t pm4Parity(uint32_t val) {
@@ -1150,7 +1188,7 @@ void runStageBlitProof() {
 void gpuWorkerMain(void *, wait_result_t) {
   gGpuTel.magic = 0x31504752u;
   gGpuLock = IOLockAlloc();
-  gpuLog("[r11-gpu] worker ready (idle; send 1/2/Z/E/G/O/F on 62099)\n");
+  gpuLog("[r11-gpu] worker ready (idle; send 1/2/Z/E/G/O/F/V on 62099)\n");
 
   uint32_t cpuBoostL = 0u;
   PE_parse_boot_argn("r11-cpu-boost", &cpuBoostL, sizeof(cpuBoostL));
@@ -1209,6 +1247,8 @@ void gpuWorkerMain(void *, wait_result_t) {
         runCmdO_CpuClkProbe();
       } else if (cmd == 'F') {
         runCmdP_CpuBoostStep();
+      } else if (cmd == 'V') {
+        runCmdV_GoldBoostStep();
       } else {
         IOLockLock(gGpuLock);
         if (cmd == '1') {
@@ -1277,7 +1317,7 @@ extern "C" size_t r11_gpu_diag(char *out, size_t cap) {
       "kmd pub=%u ib=%u/%uus 3d=%u(%u/%u,%uus) b3=(a=%u s=%u,%uus) prop=%u plug=%u fop=%u last=%s\n"
       "b4 mnt=%u err=%d marks=%u last=0x%04x rep=%u msg=\"%s\"\n"
       "fb map=%u phys=%08llx %ux%u pitch=%u\n"
-      "scanout en=%u ok=%u fb=%u last=%uus avg=%uus dc=%uus gpu=%uus copy_n=%llu copy_avg=%lluus err=%u cache=%u/%u src=%ux%u p=%u mp=%x\n"
+      "scanout en=%u ok=%u fb=%u last=%uus avg=%uus dc=%uus gpu=%uus copy_n=%llu copy_avg=%lluus err=%u cache=%u/%u src=%ux%u p=%u mp=%x cl=%u/%u\n"
       "---log---\n%s",
       gGpuTel.stage, gGpuTel.err, gGpuTel.hw_ready, gGpuTel.gpu_mhz, gGpuTel.zap_ok,
       gGpuTel.trust_before, gGpuTel.trust_after,
@@ -1313,6 +1353,7 @@ extern "C" size_t r11_gpu_diag(char *out, size_t cap) {
       gGpuTel.scanout_cache_hits, gGpuTel.scanout_cache_misses,
       gGpuTel.last_src_w, gGpuTel.last_src_h, gGpuTel.last_src_pitch,
       gLastScanoutMpidr,
+      gScanoutSilverCnt, gScanoutGoldCnt,
       gGpuLog);
   if (n < 0) return 0u;
   return (static_cast<size_t>(n) < cap) ? static_cast<size_t>(n) : (cap - 1u);
@@ -1460,6 +1501,11 @@ extern "C" int r11_gpu_scanout_frame(void *memDescVoid, uint64_t offset, const v
   uint64_t tDc0 = 0, tDc1 = 0, tG0 = 0, mp = 0;
   __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mp));
   gLastScanoutMpidr = static_cast<uint32_t>(mp & 0xffffULL);
+  if ((mp & 0xff00ULL) != 0ULL) {
+    __atomic_fetch_add(&gScanoutGoldCnt, 1u, __ATOMIC_RELAXED);
+  } else {
+    __atomic_fetch_add(&gScanoutSilverCnt, 1u, __ATOMIC_RELAXED);
+  }
   absolutetime_to_nanoseconds(mach_absolute_time(), &tDc0);
   dcacheClean(srcVirt, static_cast<size_t>(totalBytes));
   absolutetime_to_nanoseconds(mach_absolute_time(), &tDc1);
