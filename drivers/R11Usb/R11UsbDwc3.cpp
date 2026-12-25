@@ -217,6 +217,9 @@ extern volatile uint32_t armcpu_smp_fail[8] __attribute__((weak_import));
 extern volatile int32_t  armcpu_smp_psci_rc[8] __attribute__((weak_import));
 extern volatile uint32_t armcpu_core_timer[8] __attribute__((weak_import));
 extern volatile uint32_t armcpu_core_sgi[8] __attribute__((weak_import));
+extern volatile uint32_t armcpu_gic_boot[8] __attribute__((weak_import));
+extern volatile uint32_t armcpu_irq_stray __attribute__((weak_import));
+extern volatile uint32_t armcpu_irq_stray_id __attribute__((weak_import));
 extern volatile uint64_t armcpu_ipi_sent __attribute__((weak_import));
 extern volatile uint64_t armcpu_ipi_interrupts __attribute__((weak_import));
 }
@@ -556,6 +559,45 @@ static uint32_t formatDiagSnapshot(char *msg, uint32_t cap)
       (&sheng_watchdog_policy_status) ? sheng_watchdog_policy_status : -99);
   if (n < 0) n = 0;
   if (static_cast<uint32_t>(n) >= cap) n = static_cast<int>(cap) - 1;
+  if ((&armcpu_gic_boot[0] != nullptr) && static_cast<uint32_t>(n) + 16u < cap) {
+    int gn = snprintf(msg + n, cap - static_cast<uint32_t>(n),
+        "gic_b %x,%x,%x,%x,%x,%x,%x,%x stray=%u/%x\n",
+        armcpu_gic_boot[0], armcpu_gic_boot[1], armcpu_gic_boot[2], armcpu_gic_boot[3],
+        armcpu_gic_boot[4], armcpu_gic_boot[5], armcpu_gic_boot[6], armcpu_gic_boot[7],
+        (&armcpu_irq_stray) ? armcpu_irq_stray : 0u,
+        (&armcpu_irq_stray_id) ? armcpu_irq_stray_id : 0u);
+    if (gn > 0) {
+      n += gn;
+      if (static_cast<uint32_t>(n) >= cap) n = static_cast<int>(cap) - 1;
+    }
+  }
+  if ((&armcpu_smp_step[0] != nullptr) && static_cast<uint32_t>(n) + 16u < cap) {
+    int sn = snprintf(msg + n, cap - static_cast<uint32_t>(n),
+        "smp_c 1:%u/%u/%d 2:%u/%u/%d 3:%u/%u/%d 4:%u/%u/%d 5:%u/%u/%d 6:%u/%u/%d 7:%u/%u/%d\n",
+        armcpu_smp_step[1], armcpu_smp_fail[1], armcpu_smp_psci_rc[1],
+        armcpu_smp_step[2], armcpu_smp_fail[2], armcpu_smp_psci_rc[2],
+        armcpu_smp_step[3], armcpu_smp_fail[3], armcpu_smp_psci_rc[3],
+        armcpu_smp_step[4], armcpu_smp_fail[4], armcpu_smp_psci_rc[4],
+        armcpu_smp_step[5], armcpu_smp_fail[5], armcpu_smp_psci_rc[5],
+        armcpu_smp_step[6], armcpu_smp_fail[6], armcpu_smp_psci_rc[6],
+        armcpu_smp_step[7], armcpu_smp_fail[7], armcpu_smp_psci_rc[7]);
+    if (sn > 0) {
+      n += sn;
+      if (static_cast<uint32_t>(n) >= cap) n = static_cast<int>(cap) - 1;
+    }
+  }
+  if ((&armcpu_core_timer[0] != nullptr) && (&armcpu_core_sgi[0] != nullptr) && static_cast<uint32_t>(n) + 16u < cap) {
+    int tn = snprintf(msg + n, cap - static_cast<uint32_t>(n),
+        "irq_t %u,%u,%u,%u,%u,%u,%u,%u irq_s %u,%u,%u,%u,%u,%u,%u,%u\n",
+        armcpu_core_timer[0], armcpu_core_timer[1], armcpu_core_timer[2], armcpu_core_timer[3],
+        armcpu_core_timer[4], armcpu_core_timer[5], armcpu_core_timer[6], armcpu_core_timer[7],
+        armcpu_core_sgi[0], armcpu_core_sgi[1], armcpu_core_sgi[2], armcpu_core_sgi[3],
+        armcpu_core_sgi[4], armcpu_core_sgi[5], armcpu_core_sgi[6], armcpu_core_sgi[7]);
+    if (tn > 0) {
+      n += tn;
+      if (static_cast<uint32_t>(n) >= cap) n = static_cast<int>(cap) - 1;
+    }
+  }
   if (&gR11BatteryTelemetry && static_cast<uint32_t>(n) + 16u < cap) {
     const volatile struct R11BatteryTelemetry *bt = &gR11BatteryTelemetry;
     int bn = snprintf(msg + n, cap - static_cast<uint32_t>(n),
@@ -906,8 +948,8 @@ static void muxHandleTcp(const uint8_t *tcp, uint32_t len)
         c->tx_seq += n;
       }
     } else if (cmd == '1' || cmd == '2' || cmd == 'Z' || cmd == 'B' || cmd == 'G' ||
-               cmd == 'M' || cmd == '4' || cmd == 'h' || cmd == 'C') {
-      /* 分阶段触发 Adreno 512 点亮、HW 2D Blit(B)、KMD 3D 自测(M)、CPU 频率采样(C)与 GPU 线程 Home 测试(h) */
+               cmd == 'M' || cmd == '4' || cmd == 'h' || cmd == 'C' || cmd == 'O' || cmd == 'F') {
+      /* 分阶段触发 Adreno 512 点亮、HW 2D Blit(B)、KMD 3D 自测(M)、CPU 频率采样(C/O)/升频(F)与 GPU 线程 Home 测试(h) */
       if (r11_gpu_cmd) {
         r11_gpu_cmd(static_cast<char>(cmd));
         char qmsg[32];

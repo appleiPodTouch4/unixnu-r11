@@ -229,7 +229,8 @@ uint32_t gRbWptr = 0;
 
 IOLock *gGpuLock = nullptr;
 volatile uint32_t gGpuHwReady = 0;
-volatile uint32_t gScanoutEnabled = 0; // 默认关闭，经 'G' 手动验证后开启
+volatile uint32_t gScanoutEnabled = 0; // 默认关闭，经 'G' 手动验证或 r11-scanout=1 开启
+volatile uint32_t gScanoutPaused = 0;  // KMD 3D 自测期间暂避，避免与 2D Blit 抢 Ring0
 uint64_t gFbPhys = 0;
 uint32_t gFbWidth = 0;
 uint32_t gFbHeight = 0;
@@ -284,6 +285,20 @@ inline void dcacheClean(const void *ptr, size_t len) {
   uintptr_t p = reinterpret_cast<uintptr_t>(ptr) & ~63ULL;
   uintptr_t end = reinterpret_cast<uintptr_t>(ptr) + len;
   __asm__ volatile("dsb ishst" ::: "memory");
+  for (; p + 512u <= end; p += 512u) {
+    __asm__ volatile(
+        "dc cvac, %0\n\t"
+        "dc cvac, %1\n\t"
+        "dc cvac, %2\n\t"
+        "dc cvac, %3\n\t"
+        "dc cvac, %4\n\t"
+        "dc cvac, %5\n\t"
+        "dc cvac, %6\n\t"
+        "dc cvac, %7"
+        :: "r"(p), "r"(p + 64u), "r"(p + 128u), "r"(p + 192u),
+           "r"(p + 256u), "r"(p + 320u), "r"(p + 384u), "r"(p + 448u)
+        : "memory");
+  }
   for (; p < end; p += 64u) {
     __asm__ volatile("dc cvac, %0" :: "r"(p) : "memory");
   }
@@ -351,6 +366,115 @@ void readCpuClocks() {
          gGpuTel.cpu_mhz,
          gGpuTel.silver_l, (gGpuTel.silver_l * 192u) / 10u,
          gGpuTel.gold_l, (gGpuTel.gold_l * 192u) / 10u);
+}
+
+static uint32_t gCpuBoostStep = 0u;
+
+// 只读探测 Silver/Gold PLL、RCG 与 APM 状态，避免在未知电压档位下盲超。
+static void runCmdO_CpuClkProbe() {
+  MmioRegion sPll, gPll, sRcg, gRcg, apm;
+  const bool sOk  = sPll.open(0x17916000ULL, 0x1000ULL);
+  const bool gOk  = gPll.open(0x17816000ULL, 0x1000ULL);
+  const bool srOk = sRcg.open(0x17911000ULL, 0x1000ULL);
+  const bool grOk = gRcg.open(0x17811000ULL, 0x1000ULL);
+  const bool aOk  = apm.open(0x179d0000ULL, 0x1000ULL);
+
+  uint32_t sMode = 0, sL = 0, sUsr = 0, sSt = 0, sCmd = 0, sCfg = 0;
+  uint32_t gMode = 0, gL = 0, gUsr = 0, gSt = 0, gCmd = 0, gCfg = 0;
+  uint32_t aSm = 0, aSs = 0, aGm = 0, aGs = 0;
+  if (sOk)  { sMode = sPll.rd(0x0); sL = sPll.rd(0x4) & 0xffu; sUsr = sPll.rd(0xc); sSt = sPll.rd(0x2c); }
+  if (gOk)  { gMode = gPll.rd(0x0); gL = gPll.rd(0x4) & 0xffu; gUsr = gPll.rd(0xc); gSt = gPll.rd(0x2c); }
+  if (srOk) { sCmd = sRcg.rd(0x50); sCfg = sRcg.rd(0x54); }
+  if (grOk) { gCmd = gRcg.rd(0x50); gCfg = gRcg.rd(0x54); }
+  if (aOk)  { aSm = apm.rd(0x04); aSs = apm.rd(0x0c); aGm = apm.rd(0x10); aGs = apm.rd(0x18); }
+
+  if (sOk)  { gGpuTel.silver_l = sL; sPll.map->release(); sPll.desc->release(); }
+  if (gOk)  { gGpuTel.gold_l   = gL; gPll.map->release(); gPll.desc->release(); }
+  if (srOk) { sRcg.map->release(); sRcg.desc->release(); }
+  if (grOk) { gRcg.map->release(); gRcg.desc->release(); }
+  if (aOk)  { apm.map->release();  apm.desc->release();  }
+
+  gGpuTel.cpu_mhz = measureCpuMhz();
+  gpuLog("[r11-clk] mhz=%u S(m=%08x L=%u/%uM u=%08x st=%08x rcg=%08x/%08x)\n",
+         gGpuTel.cpu_mhz, sMode, sL, (sL * 192u) / 10u, sUsr, sSt, sCmd, sCfg);
+  gpuLog("[r11-clk] G(m=%08x L=%u/%uM u=%08x st=%08x rcg=%08x/%08x) apm(S=%x/%x G=%x/%x)\n",
+         gMode, gL, (gL * 192u) / 10u, gUsr, gSt, gCmd, gCfg, aSm, aSs, aGm, aGs);
+}
+
+static void applyCpuTargetL(uint32_t targetL) {
+  if (targetL < 58u || targetL > 91u) {
+    gpuLog("[r11-clk] refuse targetL=%u (safe range 58..91)\n", targetL);
+    return;
+  }
+
+  MmioRegion gPll, gRcg, sPll;
+  if (gPll.open(0x17816000ULL, 0x1000ULL) && gRcg.open(0x17811000ULL, 0x1000ULL)) {
+    const uint32_t gMode = gPll.rd(0x0);
+    const uint32_t curL  = gPll.rd(0x4) & 0xffu;
+    const uint32_t curCfg = gRcg.rd(0x54);
+    uint32_t l = curL;
+    while (l < targetL) {
+      l = (l + 4u < targetL) ? (l + 4u) : targetL;
+      gPll.wr(0x4, l);
+      IODelay(200);
+    }
+    const uint32_t gSt = gPll.rd(0x2c);
+    // R11 实测 m=0x7, st=0x00010000（bit16=LOCK_DET）。
+    const bool pllLocked = ((gMode & 0x7u) == 0x7u) && ((gSt & ((1u << 16u) | (1u << 31u))) != 0u);
+    bool muxSwitched = (curCfg == 0x00000501u);
+    if (pllLocked && curCfg != 0x00000501u) {
+      gRcg.wr(0x54, 0x00000501u);
+      gRcg.wr(0x50, gRcg.rd(0x50) | 1u);
+      for (uint32_t i = 0; i < 400u; ++i) {
+        IODelay(5);
+        if ((gRcg.rd(0x50) & 1u) == 0u) { muxSwitched = true; break; }
+      }
+    }
+    const uint32_t newL = gPll.rd(0x4) & 0xffu;
+    const uint32_t newCfg = gRcg.rd(0x54);
+    gGpuTel.gold_l = newL;
+    gpuLog("[r11-clk] G slew %u->%u(%uMHz) lock=%d mux=%d cfg=%08x->%08x st=%08x\n",
+           curL, newL, (newL * 192u) / 10u, pllLocked ? 1 : 0, muxSwitched ? 1 : 0, curCfg, newCfg, gSt);
+  } else {
+    gpuLog("[r11-clk] FAIL map goldPll/Rcg\n");
+  }
+  if (gPll.map) gPll.map->release();
+  if (gPll.desc) gPll.desc->release();
+  if (gRcg.map) gRcg.map->release();
+  if (gRcg.desc) gRcg.desc->release();
+
+  if (sPll.open(0x17916000ULL, 0x1000ULL)) {
+    const uint32_t curL = sPll.rd(0x4) & 0xffu;
+    uint32_t l = curL;
+    while (l < targetL) {
+      l = (l + 4u < targetL) ? (l + 4u) : targetL;
+      sPll.wr(0x4, l);
+      IODelay(200);
+    }
+    const uint32_t newL = sPll.rd(0x4) & 0xffu;
+    const uint32_t sSt = sPll.rd(0x2c);
+    gGpuTel.silver_l = newL;
+    gpuLog("[r11-clk] S slew %u->%u(%uMHz) st=%08x\n",
+           curL, newL, (newL * 192u) / 10u, sSt);
+    sPll.map->release(); sPll.desc->release();
+  } else {
+    gpuLog("[r11-clk] FAIL map silverPll\n");
+  }
+
+  gGpuTel.cpu_mhz = measureCpuMhz();
+  gpuLog("[r11-clk] targetL=%u done mhz=%u\n", targetL, gGpuTel.cpu_mhz);
+}
+
+// 安全分步升频：step 0 -> L=72 (1382MHz，切 Gold RCG 到 0x501), step 1 -> L=80 (1536MHz), step 2 -> L=91 (1747MHz)。
+static void runCmdP_CpuBoostStep() {
+  static constexpr uint32_t kSteps[3] = { 72u, 80u, 91u };
+  if (gCpuBoostStep >= 3u) {
+    gpuLog("[r11-clk] boost cap reached (step=%u)\n", gCpuBoostStep);
+    runCmdO_CpuClkProbe();
+    return;
+  }
+  const uint32_t targetL = kSteps[gCpuBoostStep++];
+  applyCpuTargetL(targetL);
 }
 
 inline uint32_t pm4Parity(uint32_t val) {
@@ -1025,7 +1149,14 @@ void runStageBlitProof() {
 void gpuWorkerMain(void *, wait_result_t) {
   gGpuTel.magic = 0x31504752u;
   gGpuLock = IOLockAlloc();
-  gpuLog("[r11-gpu] worker ready (idle; send 1/2/Z/E/G on 62099)\n");
+  gpuLog("[r11-gpu] worker ready (idle; send 1/2/Z/E/G/O/F on 62099)\n");
+
+  uint32_t cpuBoostL = 0u;
+  PE_parse_boot_argn("r11-cpu-boost", &cpuBoostL, sizeof(cpuBoostL));
+  if (cpuBoostL != 0u) {
+    IOSleep(1000);
+    applyCpuTargetL(cpuBoostL);
+  }
 
   uint32_t autoBringup = 0u;
   PE_parse_boot_argn("r11-gpu", &autoBringup, sizeof(autoBringup));
@@ -1037,16 +1168,29 @@ void gpuWorkerMain(void *, wait_result_t) {
     if (gGpuTel.stage == 9u && gGpuTel.err == 0u) runStageZapAndClk();
     if (gGpuTel.zap_ok != 0u) runStageBlitProof();
     IOLockUnlock(gGpuLock);
+    uint32_t autoScanout = 0u;
+    PE_parse_boot_argn("r11-scanout", &autoScanout, sizeof(autoScanout));
+    if (autoScanout == 1u && gGpuTel.zap_ok != 0u && gGpuTel.blit_ok != 0u) {
+      __atomic_store_n(&gScanoutEnabled, 1u, __ATOMIC_RELEASE);
+      gGpuTel.scanout_enabled = 1u;
+      gpuLog("[r11-gpu] auto HW 2D scanout -> ON\n");
+    }
   }
 
   for (;;) {
     uint32_t cmd = __atomic_exchange_n(&gPendingCmd, 0u, __ATOMIC_ACQ_REL);
     if (cmd != 0u && gGpuLock) {
       if (cmd == 'M') {
-        r11_gpu_kmd_publish();
-        r11_gpu_kmd_run_selftest();
-        r11_gpu_kmd_run_3d_selftest();
-        r11_gpu_kmd_run_b3_selftest();
+        __atomic_store_n(&gScanoutPaused, 1u, __ATOMIC_RELEASE);
+        IOSleep(20);
+        if (gGpuTel.kmd_published == 0u) {
+          r11_gpu_kmd_publish();
+        } else {
+          r11_gpu_kmd_run_selftest();
+          r11_gpu_kmd_run_3d_selftest();
+          r11_gpu_kmd_run_b3_selftest();
+        }
+        __atomic_store_n(&gScanoutPaused, 0u, __ATOMIC_RELEASE);
       } else if (cmd == '4') {
         r11_gpu_b4_mount();
       } else if (cmd == 'H' || cmd == 'h') {
@@ -1060,6 +1204,10 @@ void gpuWorkerMain(void *, wait_result_t) {
         }
       } else if (cmd == 'C') {
         readCpuClocks();
+      } else if (cmd == 'O') {
+        runCmdO_CpuClkProbe();
+      } else if (cmd == 'F') {
+        runCmdP_CpuBoostStep();
       } else {
         IOLockLock(gGpuLock);
         if (cmd == '1') {
@@ -1195,7 +1343,8 @@ extern "C" int r11_gpu_scanout_frame(void *memDescVoid, uint64_t offset, const v
   };
 
   if (__atomic_load_n(&gGpuHwReady, __ATOMIC_ACQUIRE) == 0u ||
-      __atomic_load_n(&gScanoutEnabled, __ATOMIC_RELAXED) == 0u) {
+      __atomic_load_n(&gScanoutEnabled, __ATOMIC_RELAXED) == 0u ||
+      __atomic_load_n(&gScanoutPaused, __ATOMIC_ACQUIRE) != 0u) {
     return 0;
   }
   IOMemoryDescriptor *memDesc = reinterpret_cast<IOMemoryDescriptor *>(memDescVoid);
@@ -1228,6 +1377,14 @@ extern "C" int r11_gpu_scanout_frame(void *memDescVoid, uint64_t offset, const v
   }
 
   IOLockLock(gGpuLock);
+  if (__atomic_load_n(&gScanoutPaused, __ATOMIC_ACQUIRE) != 0u) {
+    IOLockUnlock(gGpuLock);
+    return 0;
+  }
+  if (__atomic_load_n(&gKmdNextFence, __ATOMIC_ACQUIRE) > r11_gpu_read_completed_fence()) {
+    IOLockUnlock(gGpuLock);
+    return 0;
+  }
   if (!gFbMapped) {
     mapFbWindowLocked();
     if (!gFbMapped) { IOLockUnlock(gGpuLock); return logFallback(6u); }
@@ -1306,12 +1463,13 @@ extern "C" int r11_gpu_scanout_frame(void *memDescVoid, uint64_t offset, const v
 
   const uint64_t srcIova = kGpuSrcIovaBase + static_cast<uint64_t>(useSlot) * 0x01000000ULL + subPageOff;
   const uint64_t dstIova = kGpuFbIovaBase + (gFbPhys & 0xFFFULL);
-  const uint64_t evIova  = kGpuIovaBase + kOffFence + 32ULL;
-  const uint64_t fnIova  = kGpuIovaBase + kOffFence + 40ULL;
+  // 独占 cache line 1 (+64..+127)，与 st1/st2/blit (+0..+63) 和 KMD 3D (+128..+191) 彻底隔离。
+  const uint64_t evIova  = kGpuIovaBase + kOffFence + 64ULL;
+  const uint64_t fnIova  = kGpuIovaBase + kOffFence + 72ULL;
 
   volatile uint32_t *fence = reinterpret_cast<volatile uint32_t *>(gDmaVirt + kOffFence);
-  fence[10] = 0u; fence[11] = 0u;
-  dcacheCleanInv(const_cast<uint32_t *>(fence + 8), 32u);
+  fence[18] = 0u; fence[19] = 0u;
+  dcacheCleanInv(const_cast<uint32_t *>(fence + 16), 64u);
 
   const uint32_t wStart = gRbWptr;
   const uint32_t hbb = 1u;
@@ -1365,11 +1523,11 @@ extern "C" int r11_gpu_scanout_frame(void *memDescVoid, uint64_t offset, const v
   gKgsl.wr(kCpRbWptr, gRbWptr);
 
   bool done = false;
-  for (uint32_t i = 0; i < 1500u; ++i) {
-    IODelay(20);
+  for (uint32_t i = 0; i < 6000u; ++i) {
+    IODelay(5);
     if (gKgsl.rd(kCpRbRptr) == gRbWptr) {
-      dcacheCleanInv(const_cast<uint32_t *>(fence + 10), 16u);
-      if (fence[11] == seq) { done = true; break; }
+      dcacheCleanInv(const_cast<uint32_t *>(fence + 16), 64u);
+      if (fence[19] == seq) { done = true; break; }
     }
   }
 
@@ -1496,10 +1654,15 @@ extern "C" int r11_gpu_vm_unmap(uint64_t iova, uint64_t bytes) {
 extern "C" uint64_t r11_gpu_read_completed_fence(void) {
   if (!gDmaVirt) return 0ULL;
   volatile uint32_t *fence = reinterpret_cast<volatile uint32_t *>(gDmaVirt + kOffFence);
-  dcacheCleanInv(const_cast<uint32_t *>(fence + 12), 16u);
-  const uint64_t hw = (static_cast<uint64_t>(fence[13]) << 32u) | fence[12];
-  if (hw > gKmdCompletedFence) gKmdCompletedFence = hw;
-  return gKmdCompletedFence;
+  // 独占 cache line 2 (+128..+191)，避免与 scanout 并发 dcacheCleanInv 互踩。
+  dcacheCleanInv(const_cast<uint32_t *>(fence + 32), 64u);
+  const uint64_t hw = (static_cast<uint64_t>(fence[33]) << 32u) | fence[32];
+  uint64_t cur = __atomic_load_n(&gKmdCompletedFence, __ATOMIC_RELAXED);
+  if (hw > cur) {
+    __atomic_store_n(&gKmdCompletedFence, hw, __ATOMIC_RELEASE);
+    cur = hw;
+  }
+  return cur;
 }
 
 extern "C" int r11_gpu_submit_ibs(const uint64_t *iovas, const uint32_t *dwords,
@@ -1508,7 +1671,7 @@ extern "C" int r11_gpu_submit_ibs(const uint64_t *iovas, const uint32_t *dwords,
   if (!iovas || !dwords || count == 0u || count > 128u || !outFence) return -2;
 
   IOLockLock(gGpuLock);
-  const uint64_t nextFence = ++gKmdNextFence;
+  const uint64_t nextFence = __atomic_add_fetch(&gKmdNextFence, 1ULL, __ATOMIC_ACQ_REL);
   const uint32_t wStart = gRbWptr;
 
   // Allow preemption/yield in IB and dispatch all indirect buffers via CP_INDIRECT_BUFFER_PFE (0x3f)
@@ -1525,9 +1688,9 @@ extern "C" int r11_gpu_submit_ibs(const uint64_t *iovas, const uint32_t *dwords,
   rbEmit(0u); rbEmit(0u); rbEmit(0u); rbEmit(0u); rbEmit(0u);
   rbEmit(pkt7(0x1cu, 1u)); rbEmit(0x00000001u);
 
-  // Flush CCU + UCHE caches and write 64-bit monotonic completion fence to fence[12..13]
-  const uint64_t evIova = kGpuIovaBase + kOffFence + 56ULL;
-  const uint64_t fnIova = kGpuIovaBase + kOffFence + 48ULL;
+  // Flush CCU + UCHE caches and write 64-bit monotonic completion fence to fence[32..33] (cache line 2)
+  const uint64_t fnIova = kGpuIovaBase + kOffFence + 128ULL;
+  const uint64_t evIova = kGpuIovaBase + kOffFence + 136ULL;
   rbEmit(pkt7(0x46u, 4u)); // PC_CCU_FLUSH_COLOR_TS
   rbEmit(0x1du);
   rbEmit(static_cast<uint32_t>(evIova & 0xffffffffULL));

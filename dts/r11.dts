@@ -62,15 +62,16 @@
     };
 };
 
-// Scheduler clusters: 0-3 are the A53-class silver cores, 4-7 the A73-class gold cores.
-&cpu0 { unixnu,cluster-type = "E"; };
-&cpu1 { unixnu,cluster-type = "E"; };
-&cpu2 { unixnu,cluster-type = "E"; };
-&cpu3 { unixnu,cluster-type = "E"; };
-&cpu4 { unixnu,cluster-type = "P"; };
-&cpu5 { unixnu,cluster-type = "P"; };
-&cpu6 { unixnu,cluster-type = "P"; };
-&cpu7 { unixnu,cluster-type = "P"; };
+// Flat 8-core SMP (MAX_CPU_CLUSTERS=1, !HAS_CLUSTER): omit unixnu,cluster-type so all 8 cores
+// (Silver 0x000..0x003, Gold 0x100..0x103) stay in CLUSTER_TYPE_SMP cluster 0 (aligned with UniXNU-wayne).
+&cpu0 { };
+&cpu1 { };
+&cpu2 { };
+&cpu3 { };
+&cpu4 { };
+&cpu5 { };
+&cpu6 { };
+&cpu7 { };
 
 // Primary eMMC is the boot device and carries the GPT below.
 &emmc {

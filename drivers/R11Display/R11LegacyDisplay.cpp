@@ -197,10 +197,10 @@ public:
     bool startDisplay(IOService *provider) {
         if (!IOMobileFramebufferLegacy::start(provider)) return false;
         if (primary && bootMapping) announcePoweredByFirmware();
-        unsigned enabled = 0;
+        unsigned enabled = 1;
         PE_parse_boot_argn("offline-legacy-pm", &enabled, sizeof(enabled));
         if (!enabled) return true;
-        unsigned phase = 0;
+        unsigned phase = 4;
         PE_parse_boot_argn("offline-legacy-phase", &phase, sizeof(phase));
         if (enabled != 1 || phase != 4 || !provider || !bootMapping || !primary) {
             native_legacy_pm_observed(1, kIOReturnNotReady, 0);
@@ -246,7 +246,7 @@ public:
     }
 
     void registerService(IOOptionBits options = 0) override {
-        unsigned enabled = 0;
+        unsigned enabled = 1;
         PE_parse_boot_argn("offline-legacy-register", &enabled, sizeof(enabled));
         if (enabled != 1) native_legacy_backend_guard(84, this, __builtin_return_address(0));
         unsigned hz = 0;
@@ -274,7 +274,7 @@ public:
     }
 
     void kickOnce() {
-        unsigned enabled = 0;
+        unsigned enabled = 1;
         PE_parse_boot_argn("offline-legacy-transfer", &enabled, sizeof(enabled));
         if (enabled != 1 || transferred || !bootMapping || !primary) return;
         const OriginalLegacySwapRequest *request = pendingSwapRequest();
@@ -373,7 +373,7 @@ public:
     }
 
     bool retireSwap(const OriginalLegacySwapRequest *request, bool force) {
-        unsigned retire = 0, cpuPresent = 0;
+        unsigned retire = 0, cpuPresent = 1;
         PE_parse_boot_argn("offline-legacy-retire", &retire, sizeof(retire));
         PE_parse_boot_argn("offline-legacy-cpu-present", &cpuPresent, sizeof(cpuPresent));
         if (!(retire == 1 || cpuPresent == 1 || force)) return false;
@@ -400,7 +400,7 @@ public:
         OSObject *surface = nullptr;
         unsigned reason = 1;
         bool accepted = false;
-        unsigned enabled = 0;
+        unsigned enabled = 1;
         PE_parse_boot_argn("offline-legacy-validate", &enabled, sizeof(enabled));
         if (enabled == 1 && primary && bootMapping && request) {
             reason = 2;
@@ -475,7 +475,7 @@ public:
     }
 
     bool startHardware() override {
-        unsigned enabled = 0;
+        unsigned enabled = 1;
         PE_parse_boot_argn("offline-legacy-gop", &enabled, sizeof(enabled));
         if (enabled != 1) return false;
         PE_Video video = {};
