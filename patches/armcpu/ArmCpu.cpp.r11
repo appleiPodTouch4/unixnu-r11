@@ -279,10 +279,10 @@ OSDefineMetaClassAndStructors (ArmCpu, IOCPU)
 // interrupt was pending the whole time, on an INTID nothing had enabled.
 // Override with armcpu-timer-intid=<16..31> on a board that numbers it differently.
 static uint32_t gTimerIntid = 30;
+static uint32_t gSgiIntid = 0;      // boot-arg armcpu-sgi-intid=<0..15>
+static uint32_t gIpiSpiBase = 1008; // boot-arg armcpu-ipi-spi-base=<32..631>
 
-static uint32_t sgiPpiEnable (void) { return 1U | (1U << gTimerIntid); }
-
-static const uint32_t kIpiSpiBase = 1008;   // INTIDs 1008..1015 stand for 'IPI to logical core 0..7'
+static uint32_t sgiPpiEnable (void) { return (1U << gSgiIntid) | (1U << gTimerIntid); }
 
 // boot-irq16: the same numbers the console audit prints, but stored so the panel
 // can repaint them every tick. The console has no scrollback: the audit runs
@@ -370,7 +370,7 @@ static void write32 (uintptr_t base, unsigned offset, uint32_t value)
 // Distributor side of the software IPI of logical core `core`: group 1, edge-triggered, priority 0x80, routed to affinity `aff`, enabled.
 static void spiIpiConfigure (uintptr_t dist, uint32_t core, uint64_t aff)
 {
-  const uint32_t id = kIpiSpiBase + core;
+  const uint32_t id = gIpiSpiBase + core;
   write32 (dist, 0x80 + (id / 32) * 4, read32 (dist, 0x80 + (id / 32) * 4) | (1U << (id % 32)));
   write32 (dist, 0xc00 + (id / 16) * 4, read32 (dist, 0xc00 + (id / 16) * 4) | (2U << ((id % 16) * 2)));
   write32 (dist, 0x400 + (id / 4) * 4, 0x80808080);
@@ -382,7 +382,7 @@ static void spiIpiConfigure (uintptr_t dist, uint32_t core, uint64_t aff)
 
 static void spiIpiSend (uintptr_t dist, uint32_t core)
 {
-  const uint32_t id = kIpiSpiBase + core;
+  const uint32_t id = gIpiSpiBase + core;
   __asm__ volatile ("dsb ishst" ::: "memory");
   write32 (dist, 0x200 + (id / 32) * 4, 1U << (id % 32));
   __asm__ volatile ("dsb sy" ::: "memory");
@@ -727,6 +727,15 @@ bool ArmCpu::start (IOService *provider)
   unsigned timerIntid = 0;
   PE_parse_boot_argn ("armcpu-timer-intid", &timerIntid, sizeof (timerIntid));
   if ((timerIntid >= 16) && (timerIntid < 32)) { gTimerIntid = timerIntid; }
+  unsigned sgiIntid = 0;
+  if (PE_parse_boot_argn ("armcpu-sgi-intid", &sgiIntid, sizeof (sgiIntid)) && sgiIntid < 16) {
+    gSgiIntid = sgiIntid;
+  }
+  unsigned ipiSpiBase = 0;
+  if (PE_parse_boot_argn ("armcpu-ipi-spi-base", &ipiSpiBase, sizeof (ipiSpiBase)) &&
+      ipiSpiBase >= 32 && ipiSpiBase <= 631) {
+    gIpiSpiBase = ipiSpiBase;
+  }
   armcpu_audit_tid = gTimerIntid;
   // Default 0: the IRQ path acknowledges PPI 27 and re-arms CNTV_CVAL itself but
   // does NOT enter rtclock_intr(). boot-irq1 and boot-irq2 both went black the
@@ -1121,13 +1130,13 @@ void ArmCpu::interrupt (void)
       }
       if (gTimerCall) { rtclock_intr (0); }
       armcpu_irq_phase=3;
-    } else if ((id & 0xffffff) == 0) {
+    } else if ((id & 0xffffff) == gSgiIntid) {
       armcpu_ipi_interrupts = armcpu_ipi_interrupts + 1;
       armcpu_core_sgi[logicalId & 7] = armcpu_core_sgi[logicalId & 7] + 1;
       armcpu_irq_phase=4;
       if (ipi_handler != nullptr) { ipi_handler (); }
       armcpu_irq_phase=5;
-    } else if (gSpiIpi && (id & 0xffffff) >= kIpiSpiBase && (id & 0xffffff) < kIpiSpiBase + 8) {
+    } else if (gSpiIpi && (id & 0xffffff) >= gIpiSpiBase && (id & 0xffffff) < gIpiSpiBase + 8) {
       armcpu_ipi_interrupts = armcpu_ipi_interrupts + 1;
       armcpu_core_sgi[logicalId & 7] = armcpu_core_sgi[logicalId & 7] + 1;
       armcpu_irq_phase = 4;
@@ -1171,7 +1180,7 @@ void ArmCpu::signalCPU (IOCPU *target)
   }
   uint64_t aff = peer->signalTarget ();
   uint64_t sgi = ((aff & 0xff00000000ULL) << 16) | ((aff & 0xff0000) << 16) |
-                 ((aff & 0xff00) << 8) | (1ULL << (aff & 0xff));
+                 ((aff & 0xff00) << 8) | (static_cast<uint64_t> (gSgiIntid) << 24) | (1ULL << (aff & 0xff));
   armcpu_ipi_sent = armcpu_ipi_sent + 1;
   if (gSpiIpi) { spiIpiSend (gDist, peer->logicalId & 7); return; }
   __asm__ volatile ("dsb ishst; msr icc_sgi1r_el1, %0; isb" :: "r" (sgi) : "memory");
@@ -1270,10 +1279,135 @@ extern "C" void armcpu_sgi_selfprobe (uint64_t *out)
 
 extern "C" void armcpu_ipi_selftest (uint64_t aff)
 {
-  uint64_t sgi = ((aff & 0xff00000000ULL) << 16) | ((aff & 0xff0000) << 16) | ((aff & 0xff00) << 8) | (1ULL << (aff & 0xff));
+  uint64_t sgi = ((aff & 0xff00000000ULL) << 16) | ((aff & 0xff0000) << 16) | ((aff & 0xff00) << 8) |
+                 (static_cast<uint64_t> (gSgiIntid) << 24) | (1ULL << (aff & 0xff));
   armcpu_ipi_selftest_sent = armcpu_ipi_selftest_sent + 1;
   if (gSpiIpi) { spiIpiSend (gDist, static_cast<uint32_t> ((aff >> 8) & 7)); return; }
   __asm__ volatile ("dsb ishst; msr icc_sgi1r_el1, %0; isb" :: "r" (sgi) : "memory");
+}
+
+// 安全 SGI/SPI 探针（不访问 ICC_HPPIR*）：读取当前核 GICR 与 GICD 状态，逐一试探 SGI 0..15 是否在 ISPENDR0 置位。
+static void appendStr (char *buf, size_t cap, size_t *pos, const char *s)
+{
+  while (*s != 0 && *pos + 1 < cap) { buf[(*pos)++] = *s++; }
+}
+static void appendHex32 (char *buf, size_t cap, size_t *pos, uint32_t v)
+{
+  static const char kHex[] = "0123456789abcdef";
+  bool started = false;
+  for (int sh = 28; sh >= 0; sh -= 4) {
+    unsigned d = (v >> sh) & 0xfU;
+    if (d != 0 || started || sh == 0) {
+      started = true;
+      if (*pos + 1 < cap) { buf[(*pos)++] = kHex[d]; }
+    }
+  }
+}
+extern "C" size_t r11_armcpu_ipi_probe (char *out, size_t cap)
+{
+  if (out == nullptr || cap == 0) { return 0; }
+  size_t pos = 0;
+  if (gDist == 0 || gFrames == 0) {
+    appendStr (out, cap, &pos, "ipi-probe: gic not ready\n");
+    out[pos] = 0;
+    return pos;
+  }
+  uint64_t mpidr = 0, daif = 0, pmr = 0, ig = 0, sre = 0, ctlr = 0;
+  __asm__ volatile ("mrs %0, mpidr_el1" : "=r" (mpidr));
+  const uint32_t target = static_cast<uint32_t> ((mpidr & 0xffffffULL) | ((mpidr >> 8) & 0xff000000ULL));
+  uintptr_t redist = 0;
+  for (uint64_t offset = 0; offset + 0x20000 <= gFramesSize;) {
+    const uint64_t typer = *reinterpret_cast<volatile uint64_t *> (gFrames + offset + 8);
+    if (static_cast<uint32_t> (typer >> 32) == target) { redist = gFrames + offset; break; }
+    if ((typer & 16) != 0) { break; }
+    offset += gRedistStride != 0 ? gRedistStride : ((typer & 2) != 0 ? 0x40000 : 0x20000);
+  }
+  if (redist == 0) {
+    appendStr (out, cap, &pos, "ipi-probe: redist not found mp=");
+    appendHex32 (out, cap, &pos, static_cast<uint32_t> (mpidr));
+    appendStr (out, cap, &pos, "\n");
+    out[pos] = 0;
+    return pos;
+  }
+  const uintptr_t sgi = redist + 0x10000;
+  const uint32_t origIsen = read32 (sgi, 0x100);
+  const uint32_t origPend = read32 (sgi, 0x200);
+  const uint32_t waker = read32 (redist, 0x14);
+  const uint32_t igrp = read32 (sgi, 0x80);
+  const uint32_t igrpmod = read32 (sgi, 0xd00);
+  const uint32_t prio0 = read32 (sgi, 0x400);
+  const uint32_t dCtlr = read32 (gDist, 0x0);
+  const uint32_t dTyper = read32 (gDist, 0x4);
+  __asm__ volatile ("mrs %0, icc_pmr_el1" : "=r" (pmr));
+  __asm__ volatile ("mrs %0, icc_igrpen1_el1" : "=r" (ig));
+  __asm__ volatile ("mrs %0, icc_sre_el1" : "=r" (sre));
+  __asm__ volatile ("mrs %0, icc_ctlr_el1" : "=r" (ctlr));
+
+  uint32_t enMask = 0, sgi1Pend = 0, sgi0Pend = 0;
+  __asm__ volatile ("mrs %0, daif; msr daifset, #2; isb" : "=r" (daif) :: "memory");
+  if ((mpidr & 0xffULL) < 16ULL) {
+    const uint64_t base = ((mpidr & 0xff00000000ULL) << 16) | ((mpidr & 0xff0000ULL) << 16) |
+                          ((mpidr & 0xff00ULL) << 8) | (1ULL << (mpidr & 0xffULL));
+    for (uint32_t i = 0; i < 16; i++) {
+      const uint32_t bit = 1U << i;
+      write32 (sgi, 0x100, bit);
+      __asm__ volatile ("dsb sy; isb" ::: "memory");
+      if ((read32 (sgi, 0x100) & bit) != 0) { enMask |= bit; }
+      write32 (sgi, 0x280, bit);
+      __asm__ volatile ("dsb sy; isb" ::: "memory");
+      const uint64_t cmd = base | (static_cast<uint64_t> (i) << 24);
+      __asm__ volatile ("dsb ishst; msr icc_sgi1r_el1, %0; isb" :: "r" (cmd) : "memory");
+      for (unsigned p = 0; p < 200; p++) {
+        if ((read32 (sgi, 0x200) & bit) != 0) { sgi1Pend |= bit; break; }
+        __asm__ volatile ("isb" ::: "memory");
+      }
+      write32 (sgi, 0x280, bit);
+      __asm__ volatile ("dsb sy; isb" ::: "memory");
+      __asm__ volatile ("dsb ishst; msr icc_sgi0r_el1, %0; isb" :: "r" (cmd) : "memory");
+      for (unsigned p = 0; p < 200; p++) {
+        if ((read32 (sgi, 0x200) & bit) != 0) { sgi0Pend |= bit; break; }
+        __asm__ volatile ("isb" ::: "memory");
+      }
+      write32 (sgi, 0x280, bit);
+      if ((origIsen & bit) == 0) { write32 (sgi, 0x180, bit); }
+    }
+    write32 (sgi, 0x100, origIsen);
+    __asm__ volatile ("dsb sy; isb" ::: "memory");
+  }
+  __asm__ volatile ("msr daif, %0; isb" :: "r" (daif) : "memory");
+
+  appendStr (out, cap, &pos, "ipi mp="); appendHex32 (out, cap, &pos, static_cast<uint32_t> (mpidr));
+  appendStr (out, cap, &pos, " sgi="); appendHex32 (out, cap, &pos, gSgiIntid);
+  appendStr (out, cap, &pos, " spib="); appendHex32 (out, cap, &pos, gIpiSpiBase);
+  appendStr (out, cap, &pos, " waker="); appendHex32 (out, cap, &pos, waker);
+  appendStr (out, cap, &pos, " isen="); appendHex32 (out, cap, &pos, origIsen);
+  appendStr (out, cap, &pos, " pend="); appendHex32 (out, cap, &pos, origPend);
+  appendStr (out, cap, &pos, "\nigrp="); appendHex32 (out, cap, &pos, igrp);
+  appendStr (out, cap, &pos, " mod="); appendHex32 (out, cap, &pos, igrpmod);
+  appendStr (out, cap, &pos, " pr0="); appendHex32 (out, cap, &pos, prio0);
+  appendStr (out, cap, &pos, " dc="); appendHex32 (out, cap, &pos, dCtlr);
+  appendStr (out, cap, &pos, " dt="); appendHex32 (out, cap, &pos, dTyper);
+  appendStr (out, cap, &pos, " pmr="); appendHex32 (out, cap, &pos, static_cast<uint32_t> (pmr));
+  appendStr (out, cap, &pos, " ig="); appendHex32 (out, cap, &pos, static_cast<uint32_t> (ig));
+  appendStr (out, cap, &pos, " sre="); appendHex32 (out, cap, &pos, static_cast<uint32_t> (sre));
+  appendStr (out, cap, &pos, " cc="); appendHex32 (out, cap, &pos, static_cast<uint32_t> (ctlr));
+  appendStr (out, cap, &pos, "\nenM="); appendHex32 (out, cap, &pos, enMask);
+  appendStr (out, cap, &pos, " sgi1P="); appendHex32 (out, cap, &pos, sgi1Pend);
+  appendStr (out, cap, &pos, " sgi0P="); appendHex32 (out, cap, &pos, sgi0Pend);
+  appendStr (out, cap, &pos, "\nspi_en(16..19)=");
+  const unsigned maxW = ((dTyper & 31U) + 1U);
+  for (unsigned w = 16; w < 20 && w < maxW; w++) {
+    appendHex32 (out, cap, &pos, read32 (gDist, 0x100 + w * 4));
+    appendStr (out, cap, &pos, ",");
+  }
+  appendStr (out, cap, &pos, " grp(16..19)=");
+  for (unsigned w = 16; w < 20 && w < maxW; w++) {
+    appendHex32 (out, cap, &pos, read32 (gDist, 0x80 + w * 4));
+    appendStr (out, cap, &pos, ",");
+  }
+  appendStr (out, cap, &pos, "\n");
+  out[pos] = 0;
+  return pos;
 }
 
 // Read-only live sample of the registers that say where the interrupt path

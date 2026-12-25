@@ -45,6 +45,7 @@ archives = [
   "build-corecrypto-14.py --namespace",
   "component:ArmDTPlatform",
   "component:ArmCpu",
+  "build-r11-armcpu.py",
   "component:SoftwareAES",
   "build-software-aes-bindings.py",
   "build-mockfs-fixture.py",
@@ -579,8 +580,11 @@ kernel_args = [
   "armcpu-timer-call=1",
   # Mainline Linux sdm660.dtsi: Virtual Timer (CNTV) is PPI 3 -> INTID 19 (16+3).
   # INTID 30 and 21 were stuck level-high PPIs causing a 250,000 IRQ/s storm!
-  # 已验证的 8 核扁平 SMP + 1747MHz 全核升频 + Adreno 512 600MHz HW 2D Scanout
+  # 已验证的 8 核扁平 SMP + 1747MHz 全核升频 + SPI IPI (600..607) + Adreno 512 600MHz HW 2D Scanout
   "sheng-smp=1",
+  "armcpu-spi-ipi=1",
+  "armcpu-ipi-spi-base=600",
+  "armcpu-self-ipi=1",
   "r11-cpu-boost=91",
   "r11-gpu=1",
   "r11-scanout=1",

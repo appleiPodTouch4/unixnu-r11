@@ -208,6 +208,7 @@ static uint8_t  gLogRing[kLogRingSize];
 static uint32_t gLogWritePos = 0u;
 static uint32_t gLogReadPos  = 0u;
 
+extern "C" size_t r11_armcpu_ipi_probe(char *out, size_t cap) __attribute__((weak_import));
 extern "C" {
 extern volatile uint32_t armcpu_smp_requested __attribute__((weak_import));
 extern volatile uint32_t armcpu_smp_running __attribute__((weak_import));
@@ -914,6 +915,22 @@ static void muxHandleTcp(const uint8_t *tcp, uint32_t len)
         const uint32_t sn = (static_cast<uint32_t>(n) > 3500u) ? 3500u : static_cast<uint32_t>(n);
         muxDiagSendSlice(*c, gDiagBuf, sn);
         c->tx_seq += sn;
+      }
+    } else if (cmd == 'Q') {
+      /* 安全探测当前核 GICR/SGI 0..15 与 SPI 16..19 寄存器状态（不触碰 ICC_HPPIR*） */
+      gDiagLogLen = 0u;
+      if (r11_armcpu_ipi_probe) {
+        gDiagLogLen = static_cast<uint32_t>(r11_armcpu_ipi_probe(reinterpret_cast<char *>(gDiagBuf), sizeof(gDiagBuf)));
+      }
+      if (gDiagLogLen == 0u) {
+        const char nm[] = "ipi-probe unavailable\n";
+        muxSendTcp(c->dport, c->sport, c->tx_seq, c->rx_seq, kTcpAck,
+                   reinterpret_cast<const uint8_t *>(nm), sizeof(nm) - 1u);
+        c->tx_seq += sizeof(nm) - 1u;
+      } else {
+        const uint32_t n = (gDiagLogLen > 3500u) ? 3500u : gDiagLogLen;
+        muxDiagSendSlice(*c, gDiagBuf, n);
+        c->tx_seq += n;
       }
     } else if (cmd == 'k') {
       /* 导出 AppleKeyStore selector 调用次数与返回码 */

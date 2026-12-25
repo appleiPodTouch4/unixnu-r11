@@ -231,6 +231,7 @@ IOLock *gGpuLock = nullptr;
 volatile uint32_t gGpuHwReady = 0;
 volatile uint32_t gScanoutEnabled = 0; // 默认关闭，经 'G' 手动验证或 r11-scanout=1 开启
 volatile uint32_t gScanoutPaused = 0;  // KMD 3D 自测期间暂避，避免与 2D Blit 抢 Ring0
+volatile uint32_t gLastScanoutMpidr = 0;
 uint64_t gFbPhys = 0;
 uint32_t gFbWidth = 0;
 uint32_t gFbHeight = 0;
@@ -1276,7 +1277,7 @@ extern "C" size_t r11_gpu_diag(char *out, size_t cap) {
       "kmd pub=%u ib=%u/%uus 3d=%u(%u/%u,%uus) b3=(a=%u s=%u,%uus) prop=%u plug=%u fop=%u last=%s\n"
       "b4 mnt=%u err=%d marks=%u last=0x%04x rep=%u msg=\"%s\"\n"
       "fb map=%u phys=%08llx %ux%u pitch=%u\n"
-      "scanout en=%u ok=%u fb=%u last=%uus avg=%uus dc=%uus gpu=%uus copy_n=%llu copy_avg=%lluus err=%u cache=%u/%u src=%ux%u p=%u\n"
+      "scanout en=%u ok=%u fb=%u last=%uus avg=%uus dc=%uus gpu=%uus copy_n=%llu copy_avg=%lluus err=%u cache=%u/%u src=%ux%u p=%u mp=%x\n"
       "---log---\n%s",
       gGpuTel.stage, gGpuTel.err, gGpuTel.hw_ready, gGpuTel.gpu_mhz, gGpuTel.zap_ok,
       gGpuTel.trust_before, gGpuTel.trust_after,
@@ -1311,6 +1312,7 @@ extern "C" size_t r11_gpu_diag(char *out, size_t cap) {
       gGpuTel.scanout_last_err,
       gGpuTel.scanout_cache_hits, gGpuTel.scanout_cache_misses,
       gGpuTel.last_src_w, gGpuTel.last_src_h, gGpuTel.last_src_pitch,
+      gLastScanoutMpidr,
       gGpuLog);
   if (n < 0) return 0u;
   return (static_cast<size_t>(n) < cap) ? static_cast<size_t>(n) : (cap - 1u);
@@ -1455,7 +1457,9 @@ extern "C" int r11_gpu_scanout_frame(void *memDescVoid, uint64_t offset, const v
     gGpuTel.scanout_cache_misses = gGpuTel.scanout_cache_misses + 1u;
   }
 
-  uint64_t tDc0 = 0, tDc1 = 0, tG0 = 0;
+  uint64_t tDc0 = 0, tDc1 = 0, tG0 = 0, mp = 0;
+  __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mp));
+  gLastScanoutMpidr = static_cast<uint32_t>(mp & 0xffffULL);
   absolutetime_to_nanoseconds(mach_absolute_time(), &tDc0);
   dcacheClean(srcVirt, static_cast<size_t>(totalBytes));
   absolutetime_to_nanoseconds(mach_absolute_time(), &tDc1);
