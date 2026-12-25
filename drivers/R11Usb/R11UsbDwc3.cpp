@@ -55,6 +55,48 @@ extern void r11_gpu_cmd(char ch) __attribute__((weak_import));
 extern size_t r11_gpu_diag(char *out, size_t cap) __attribute__((weak_import));
 extern size_t r11_read_file_tail(const char *path, uint32_t page, char *out, size_t cap) __attribute__((weak_import));
 extern size_t r11_stat_paths(char *out, size_t cap) __attribute__((weak_import));
+extern volatile uint32_t r11_emmc_mode __attribute__((weak_import));
+extern volatile uint32_t r11_emmc_tune_mask __attribute__((weak_import));
+extern volatile int32_t  r11_emmc_tune_phase __attribute__((weak_import));
+extern volatile uint32_t r11_emmc_dll_cfg __attribute__((weak_import));
+extern volatile uint32_t r11_emmc_dll_st __attribute__((weak_import));
+extern volatile uint32_t r11_emmc_vspec __attribute__((weak_import));
+extern volatile uint32_t r11_emmc_vspec3 __attribute__((weak_import));
+extern volatile uint32_t r11_emmc_hc2_cur __attribute__((weak_import));
+extern volatile uint32_t r11_emmc_gpll4_mode __attribute__((weak_import));
+extern volatile uint32_t r11_emmc_gcc_cfg __attribute__((weak_import));
+extern volatile unsigned int qcom_emmc_hc1 __attribute__((weak_import));
+extern volatile unsigned int sirius_emmc_clock __attribute__((weak_import));
+extern volatile uint32_t r11_emmc_adma_rd_ok __attribute__((weak_import));
+extern volatile uint32_t r11_emmc_adma_rd_fb __attribute__((weak_import));
+extern volatile uint32_t r11_emmc_adma_wr_ok __attribute__((weak_import));
+extern volatile uint32_t r11_emmc_adma_wr_fb __attribute__((weak_import));
+extern volatile uint32_t r11_emmc_c18_ok __attribute__((weak_import));
+extern volatile uint32_t r11_emmc_c25_ok __attribute__((weak_import));
+extern volatile uint32_t r11_emmc_native_err __attribute__((weak_import));
+extern volatile uint32_t r11_emmc_last_adma_err __attribute__((weak_import));
+extern volatile uint32_t r11_rw_ok __attribute__((weak_import));
+extern volatile uint64_t r11_emmc_rd_bytes __attribute__((weak_import));
+extern volatile uint64_t r11_emmc_rd_ticks __attribute__((weak_import));
+extern volatile uint64_t r11_emmc_wr_bytes __attribute__((weak_import));
+extern volatile uint64_t r11_emmc_wr_ticks __attribute__((weak_import));
+extern volatile uint64_t r11_emmc_bench_bytes __attribute__((weak_import));
+extern volatile uint64_t r11_emmc_bench_ticks __attribute__((weak_import));
+extern volatile uint32_t r11_emmc_bench_err __attribute__((weak_import));
+extern volatile uint32_t r11_emmc_in_flight __attribute__((weak_import));
+extern volatile uint32_t r11_emmc_last_lba __attribute__((weak_import));
+extern volatile uint32_t r11_emmc_last_n __attribute__((weak_import));
+extern volatile uint32_t r11_emmc_adma_256k __attribute__((weak_import));
+extern volatile uint32_t r11_emmc_max_blks __attribute__((weak_import));
+extern volatile uint32_t r11_emmc_ltag __attribute__((weak_import));
+extern volatile uint32_t r11_emmc_lsub __attribute__((weak_import));
+extern volatile uint32_t r11_emmc_lcnt __attribute__((weak_import));
+extern volatile uint32_t r11_emmc_ucnt __attribute__((weak_import));
+extern volatile uint64_t r11_emmc_l0 __attribute__((weak_import));
+extern volatile uint64_t r11_emmc_l1 __attribute__((weak_import));
+extern char r11_vol_info[64] __attribute__((weak_import));
+extern char r11_sysos_info[64] __attribute__((weak_import));
+extern int qcom_emmc_bench_read_16m(void) __attribute__((weak_import));
 }
 
 namespace {
@@ -198,6 +240,7 @@ static uint64_t  gDmaPhys = 0ULL;
 static volatile uint32_t gQuiesceRequested = 0u;
 static volatile uint32_t gQuiesced         = 0u;
 static volatile uint32_t gRebootRequested  = 0u;
+static volatile int32_t  gPendingKey       = -1;
 static uint32_t gUsbMode = 1u; /* 1 = Apple iPad USBMux (0x05AC:0x12AB), 0 = 独立 CDC-ACM 串口 (0x0525:0xA4A7) */
 
 /* Control transfer state */
@@ -762,6 +805,74 @@ static void muxHandleTcp(const uint8_t *tcp, uint32_t len)
         muxDiagSendSlice(*c, gDiagBuf, n);
         c->tx_seq += n;
       }
+    } else if (cmd == 'e' || cmd == 'E') {
+      if (cmd == 'E' && qcom_emmc_bench_read_16m) {
+        (void)qcom_emmc_bench_read_16m();
+      }
+      const uint64_t rb = (&r11_emmc_rd_bytes != nullptr) ? r11_emmc_rd_bytes : 0ULL;
+      const uint64_t rt = (&r11_emmc_rd_ticks != nullptr) ? r11_emmc_rd_ticks : 0ULL;
+      const uint64_t wb = (&r11_emmc_wr_bytes != nullptr) ? r11_emmc_wr_bytes : 0ULL;
+      const uint64_t wt = (&r11_emmc_wr_ticks != nullptr) ? r11_emmc_wr_ticks : 0ULL;
+      const uint64_t bb = (&r11_emmc_bench_bytes != nullptr) ? r11_emmc_bench_bytes : 0ULL;
+      const uint64_t bt = (&r11_emmc_bench_ticks != nullptr) ? r11_emmc_bench_ticks : 0ULL;
+      /* 19.2 MHz ticks -> MB/s * 10 = (bytes * 192000000) / (ticks * 1048576) */
+      const uint32_t r_mb10 = rt ? static_cast<uint32_t>((rb * 183ULL) / rt) : 0u;
+      const uint32_t w_mb10 = wt ? static_cast<uint32_t>((wb * 183ULL) / wt) : 0u;
+      const uint32_t b_mb10 = bt ? static_cast<uint32_t>((bb * 183ULL) / bt) : 0u;
+      const uint32_t mode = (&r11_emmc_mode != nullptr) ? r11_emmc_mode : 0u;
+      const char *mname = (mode == 2u) ? "ADMA2-HS200-192M" :
+                          (mode == 1u) ? "ADMA2-50M" : "PIO-50M";
+      int n = snprintf(
+          reinterpret_cast<char *>(gDiagBuf), sizeof(gDiagBuf),
+          "emmc mode=%u(%s) rw_ok=%u err=%03x adma_err=%08x\n"
+          "clk gcc=%08x g4=%08x hc1=%02x hc2=%04x clk=%04x vs=%08x vs3=%08x\n"
+          "dll cfg=%08x st=%08x tune_mask=%04x phase=%d\n"
+          "adma rd=%u/%u wr=%u/%u c18=%u c25=%u a256=%u maxb=%u\n"
+          "state fl=%u lock=%u/%u/%u u=%u mtx=%016llx/%016llx last=%x/%u vol=%s sys=%s\n"
+          "rd=%lluB %u.%uMB/s wr=%lluB %u.%uMB/s bench=%lluB %u.%uMB/s berr=%x\n",
+          mode, mname,
+          (&r11_rw_ok != nullptr) ? r11_rw_ok : 0u,
+          (&r11_emmc_native_err != nullptr) ? r11_emmc_native_err : 0u,
+          (&r11_emmc_last_adma_err != nullptr) ? r11_emmc_last_adma_err : 0u,
+          (&r11_emmc_gcc_cfg != nullptr) ? r11_emmc_gcc_cfg : 0u,
+          (&r11_emmc_gpll4_mode != nullptr) ? r11_emmc_gpll4_mode : 0u,
+          (&qcom_emmc_hc1 != nullptr) ? qcom_emmc_hc1 : 0u,
+          (&r11_emmc_hc2_cur != nullptr) ? r11_emmc_hc2_cur : 0u,
+          (&sirius_emmc_clock != nullptr) ? sirius_emmc_clock : 0u,
+          (&r11_emmc_vspec != nullptr) ? r11_emmc_vspec : 0u,
+          (&r11_emmc_vspec3 != nullptr) ? r11_emmc_vspec3 : 0u,
+          (&r11_emmc_dll_cfg != nullptr) ? r11_emmc_dll_cfg : 0u,
+          (&r11_emmc_dll_st != nullptr) ? r11_emmc_dll_st : 0u,
+          (&r11_emmc_tune_mask != nullptr) ? r11_emmc_tune_mask : 0u,
+          (&r11_emmc_tune_phase != nullptr) ? r11_emmc_tune_phase : -1,
+          (&r11_emmc_adma_rd_ok != nullptr) ? r11_emmc_adma_rd_ok : 0u,
+          (&r11_emmc_adma_rd_fb != nullptr) ? r11_emmc_adma_rd_fb : 0u,
+          (&r11_emmc_adma_wr_ok != nullptr) ? r11_emmc_adma_wr_ok : 0u,
+          (&r11_emmc_adma_wr_fb != nullptr) ? r11_emmc_adma_wr_fb : 0u,
+          (&r11_emmc_c18_ok != nullptr) ? r11_emmc_c18_ok : 0u,
+          (&r11_emmc_c25_ok != nullptr) ? r11_emmc_c25_ok : 0u,
+          (&r11_emmc_adma_256k != nullptr) ? r11_emmc_adma_256k : 0u,
+          (&r11_emmc_max_blks != nullptr) ? r11_emmc_max_blks : 0u,
+          (&r11_emmc_in_flight != nullptr) ? r11_emmc_in_flight : 0u,
+          (&r11_emmc_ltag != nullptr) ? r11_emmc_ltag : 0u,
+          (&r11_emmc_lsub != nullptr) ? r11_emmc_lsub : 0u,
+          (&r11_emmc_lcnt != nullptr) ? r11_emmc_lcnt : 0u,
+          (&r11_emmc_ucnt != nullptr) ? r11_emmc_ucnt : 0u,
+          static_cast<unsigned long long>((&r11_emmc_l0 != nullptr) ? r11_emmc_l0 : 0ULL),
+          static_cast<unsigned long long>((&r11_emmc_l1 != nullptr) ? r11_emmc_l1 : 0ULL),
+          (&r11_emmc_last_lba != nullptr) ? r11_emmc_last_lba : 0u,
+          (&r11_emmc_last_n != nullptr) ? r11_emmc_last_n : 0u,
+          (r11_vol_info != nullptr && r11_vol_info[0]) ? r11_vol_info : "-",
+          (r11_sysos_info != nullptr && r11_sysos_info[0]) ? r11_sysos_info : "-",
+          static_cast<unsigned long long>(rb), r_mb10 / 10u, r_mb10 % 10u,
+          static_cast<unsigned long long>(wb), w_mb10 / 10u, w_mb10 % 10u,
+          static_cast<unsigned long long>(bb), b_mb10 / 10u, b_mb10 % 10u,
+          (&r11_emmc_bench_err != nullptr) ? r11_emmc_bench_err : 0u);
+      if (n > 0) {
+        const uint32_t sn = (static_cast<uint32_t>(n) > 3500u) ? 3500u : static_cast<uint32_t>(n);
+        muxDiagSendSlice(*c, gDiagBuf, sn);
+        c->tx_seq += sn;
+      }
     } else if (cmd == 'k') {
       /* 导出 AppleKeyStore selector 调用次数与返回码 */
       gDiagLogLen = 0u;
@@ -832,6 +943,13 @@ static void muxHandleTcp(const uint8_t *tcp, uint32_t len)
         muxDiagSendSlice(*c, gDiagBuf, n);
         c->tx_seq += n;
       }
+    } else if (cmd == 'H' || cmd == 'U' || cmd == 'D' || cmd == 'W') {
+      const int32_t key = (cmd == 'W') ? 0 : (cmd == 'U') ? 1 : (cmd == 'D') ? 2 : 3;
+      __atomic_store_n(&gPendingKey, key, __ATOMIC_RELEASE);
+      const char kmsg[] = "key queued\n";
+      muxSendTcp(c->dport, c->sport, c->tx_seq, c->rx_seq, kTcpAck,
+                 reinterpret_cast<const uint8_t *>(kmsg), sizeof(kmsg) - 1u);
+      c->tx_seq += sizeof(kmsg) - 1u;
     } else {
       char msg[1536];
       uint32_t mlen = formatDiagSnapshot(msg, sizeof(msg));
@@ -1874,6 +1992,12 @@ static void usbWorkerMain(void *param, wait_result_t wr)
         (void)boot_reset_bootloader(text, sizeof(text));
       }
       __atomic_store_n(&gRebootRequested, 0u, __ATOMIC_RELEASE);
+    }
+    const int32_t pkey = __atomic_exchange_n(&gPendingKey, -1, __ATOMIC_ACQ_REL);
+    if (pkey >= 0) {
+      wayne_hid_key(pkey, 1);
+      IOSleep(80u);
+      wayne_hid_key(pkey, 0);
     }
     IOSleep(2u);
   }

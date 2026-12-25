@@ -136,6 +136,10 @@ text_fixups = [
   "backboardd,7f904,1f2003d580963f58,8500001480963f58",
   # lockdownd: CFPreferencesSynchronize(com.apple.mobile.ldpair) 返回 false 会导致 store_pair_record 回滚删除配对记录
   "lockdownd,1970c,2001003400008052,1f2003d500008052",
+  # mediaserverd: 跳过 CMCapture ___FigPreloadShadersInternal_block_invoke_2（无 GPU/OpenGL 时 CI::GLContext::init 空指针崩溃导致音量条失效）
+  "dyld_shared_cache_arm64.09,68db410,fc6fbaa9fa6701a9,c0035fd6fa6701a9",
+  # assistivetouchd: _handleHomeButtonDispatch: 依赖 IOHIDResource(_homeButtonUserDevice)，重定向到 _sendButtonEvent:(0x3e8/0x3e9)
+  "dyld_shared_cache_arm64.37,1a6f418,ff0303d1fd7b0ba9fdc30291088705f0,48000012297d80522201084b77690014",
 ]
 kernel_args = [
   # "r11-skip-match=1",   # diagnostic only: skipping IOKit matching stalls the boot earlier (vm_set_redirections)

@@ -1,0 +1,824 @@
+# Native eMMC acceleration for OPPO R11 (SDM660 sdhci-msm-v5):
+# 64-bit ADMA2 DMA (up to 256 KiB reads / 128 KiB writes) + HS200 (192 MHz GPLL4/8 + CM DLL + CMD21 tuning)
+# with strict verification and automatic fallback to ADMA2-50 / PIO-50.
+diff --git a/bsd/dev/qcom_emmc.c b/bsd/dev/qcom_emmc.c
+--- a/bsd/dev/qcom_emmc.c
++++ b/bsd/dev/qcom_emmc.c
+@@ -2061,9 +2061,17 @@
+ 		goto done;
+ 	}
+ 
++	extern volatile uint32_t r11_emmc_ltag, r11_emmc_lsub, r11_emmc_lcnt;
+ 	lck_mtx_lock(&qcom_emmc_lock);
++	r11_emmc_ltag = 6u;
++	r11_emmc_lsub = 601u;
++	r11_emmc_lcnt++;
+ 	error = qcom_emmc_read_blocks(su.first_block + off / EMMC_BLOCK,
+ 	    (count + EMMC_BLOCK - 1) / EMMC_BLOCK, (uint8_t *)vaddr);
++	r11_emmc_lsub = 602u;
++	r11_emmc_ltag = 0u;
+ 	lck_mtx_unlock(&qcom_emmc_lock);
++	extern volatile uint32_t r11_emmc_ucnt;
++	r11_emmc_ucnt++;
+ 	buf_unmap(bp);
+ 	if (!error) {
+@@ -2228,8 +2236,12 @@
+ 		BP_STAGE("emmc: warm gpt");
+ 		if (!qcom_emmc_early) {
+ 			lck_mtx_lock(&qcom_emmc_lock);
++			extern volatile uint32_t r11_emmc_ltag;
++			r11_emmc_ltag = 7u;
+ 		}
+ 		error = emmc_find_partition(want);
+ 		if (!qcom_emmc_early) {
++			extern volatile uint32_t r11_emmc_ltag;
++			r11_emmc_ltag = 0u;
+ 			lck_mtx_unlock(&qcom_emmc_lock);
+ 		}
+@@ -2305,4 +2317,6 @@
+ 	if (!qcom_emmc_early) {
+ 		lck_mtx_lock(&qcom_emmc_lock);
++		extern volatile uint32_t r11_emmc_ltag;
++		r11_emmc_ltag = 8u;
+ 	}
+ 	error = emmc_device_init();
+@@ -2314,3 +2328,5 @@
+ 	if (!qcom_emmc_early) {
++		extern volatile uint32_t r11_emmc_ltag;
++		r11_emmc_ltag = 0u;
+ 		lck_mtx_unlock(&qcom_emmc_lock);
+ 	}
+@@ -2664,13 +2680,567 @@
+ 	return 0;
+ }
+ 
++
++/*
++ * R11 native eMMC acceleration:
++ *   - 64-bit ADMA2 DMA (up to 512 blocks = 256 KiB per CMD18/CMD25, page-by-page descriptors)
++ *   - SDM660 sdhci-msm-v5 HS200 (192 MHz GPLL4/8 + CM DLL + 16-phase CMD21 tuning)
++ *   - Safe readback verification on every tier with automatic fallback to ADMA2-50 / PIO-50
++ */
++#define R11_ADMA_MAX_BLOCKS   512u
++#define R11_ADMA_MAX_BYTES    (R11_ADMA_MAX_BLOCKS * EMMC_BLOCK)
++#define R11_ADMA_DESC_COUNT   (R11_ADMA_MAX_BYTES / 4096u)
++
++#define MSM_CORE_DLL_CONFIG   0x200u
++#define MSM_CORE_DLL_STATUS   0x208u
++#define MSM_CORE_VENDOR_SPEC  0x20cu
++#define MSM_CORE_ADMA_ERR0    0x214u
++#define MSM_CORE_VENDOR_SPEC3 0x250u
++#define MSM_CORE_DLL_CONFIG_2 0x254u
++#define MSM_CORE_MCI_VERSION  0x318u
++
++#define MSM_DLL_LOCK          (1u << 7)
++#define MSM_DLL_EN            (1u << 16)
++#define MSM_CDR_EN            (1u << 17)
++#define MSM_CK_OUT_EN         (1u << 18)
++#define MSM_CDR_EXT_EN        (1u << 19)
++#define MSM_CDR_SELEXT_SHIFT  20u
++#define MSM_CDR_SELEXT_MASK   (0xfu << MSM_CDR_SELEXT_SHIFT)
++#define MSM_CMUX_PHASE_SHIFT  24u
++#define MSM_CMUX_PHASE_MASK   (7u << MSM_CMUX_PHASE_SHIFT)
++#define MSM_DLL_PDN           (1u << 29)
++#define MSM_DLL_RST           (1u << 30)
++
++#define MSM_CLK_PWRSAVE       (1u << 1)
++#define MSM_MCLK_SEL_MASK     (3u << 8)
++#define MSM_MCLK_SEL_DFLT     (2u << 8)
++#define MSM_HC_SELECT_IN_EN   (1u << 18)
++#define MSM_HC_SELECT_IN_MASK (7u << 19)
++#define MSM_PWRSAVE_DLL       (1u << 3)
++#define MSM_FLL_CYCLE_CNT     (1u << 18)
++#define MSM_DLL_CLOCK_DISABLE (1u << 21)
++
++static int r11_emmc_wait_idle_us(uint32_t budget_us);
++static int r11_emmc_wait_ready_us(uint32_t budget_us);
++static int r11_emmc_cmd_short(unsigned idx, uint32_t arg, int r1b, uint32_t *out_r1);
++static void r11_emmc_swrst_cmddat(void);
++static void r11_emmc_enable_int_status(void);
++static void r11_emmc_boost_locked(void);
++static uint8_t  r11_adma_buf[R11_ADMA_MAX_BYTES] __attribute__((aligned(4096)));
++static uint32_t r11_adma_desc[R11_ADMA_DESC_COUNT * 3u] __attribute__((aligned(4096)));
++static uint8_t  r11_adma_desc_guard[128];
++static int      r11_boost_done = 0;
++
++volatile uint32_t r11_emmc_mode = 0;       /* 0=PIO-50 1=ADMA2-50 2=ADMA2-HS200-192 */
++volatile uint32_t r11_emmc_tune_mask = 0;
++volatile int32_t  r11_emmc_tune_phase = -1;
++volatile uint32_t r11_emmc_dll_cfg = 0;
++volatile uint32_t r11_emmc_dll_st = 0;
++volatile uint32_t r11_emmc_vspec = 0;
++volatile uint32_t r11_emmc_vspec3 = 0;
++volatile uint32_t r11_emmc_hc2_cur = 0;
++volatile uint32_t r11_emmc_gpll4_mode = 0;
++volatile uint32_t r11_emmc_adma_rd_ok = 0;
++volatile uint32_t r11_emmc_adma_rd_fb = 0;
++volatile uint32_t r11_emmc_adma_wr_ok = 0;
++volatile uint32_t r11_emmc_adma_wr_fb = 0;
++volatile uint32_t r11_emmc_native_err = 0;
++volatile uint32_t r11_emmc_last_adma_err = 0;
++volatile uint64_t r11_emmc_bench_bytes = 0;
++volatile uint64_t r11_emmc_bench_ticks = 0;
++volatile uint32_t r11_emmc_bench_err = 0;
++volatile uint32_t r11_emmc_in_flight = 0;
++volatile uint32_t r11_emmc_last_lba = 0;
++volatile uint32_t r11_emmc_last_n = 0;
++volatile uint32_t r11_emmc_max_blks = R11_ADMA_MAX_BLOCKS;
++volatile uint32_t r11_emmc_adma_256k = 0;
++volatile uint32_t r11_emmc_ltag = 0;
++volatile uint32_t r11_emmc_lsub = 0;
++volatile uint32_t r11_emmc_lcnt = 0;
++volatile uint32_t r11_emmc_ucnt = 0;
++volatile uint64_t r11_emmc_l0 = 0;
++volatile uint64_t r11_emmc_l1 = 0;
++
++static uint8_t r11_emmc_best_hc1 = 0x20u;
++static int r11_emmc_adma_wr_qualified = 0;
++
++static const uint8_t r11_tuning_pattern_8bit[128] = {
++	0xff, 0xff, 0x00, 0xff, 0xff, 0xff, 0x00, 0x00,
++	0xff, 0xff, 0xcc, 0xcc, 0xcc, 0x33, 0xcc, 0xcc,
++	0xcc, 0x33, 0x33, 0xcc, 0xcc, 0xcc, 0xff, 0xff,
++	0xff, 0xee, 0xff, 0xff, 0xff, 0xee, 0xee, 0xff,
++	0xff, 0xff, 0xdd, 0xff, 0xff, 0xff, 0xdd, 0xdd,
++	0xff, 0xff, 0xff, 0xbb, 0xff, 0xff, 0xff, 0xbb,
++	0xbb, 0xff, 0xff, 0xff, 0x77, 0xff, 0xff, 0xff,
++	0x77, 0x77, 0xff, 0x77, 0xbb, 0xdd, 0xee, 0xff,
++	0xff, 0xff, 0xff, 0x00, 0xff, 0xff, 0xff, 0x00,
++	0x00, 0xff, 0xff, 0xcc, 0xcc, 0xcc, 0x33, 0xcc,
++	0xcc, 0xcc, 0x33, 0x33, 0xcc, 0xcc, 0xcc, 0xff,
++	0xff, 0xff, 0xee, 0xff, 0xff, 0xff, 0xee, 0xee,
++	0xff, 0xff, 0xff, 0xdd, 0xff, 0xff, 0xff, 0xdd,
++	0xdd, 0xff, 0xff, 0xff, 0xbb, 0xff, 0xff, 0xff,
++	0xbb, 0xbb, 0xff, 0xff, 0xff, 0x77, 0xff, 0xff,
++	0xff, 0x77, 0x77, 0xff, 0x77, 0xbb, 0xdd, 0xee,
++};
++
++static uint64_t
++r11_adma_build_desc(uint8_t *buf, uint32_t bytes)
++{
++	uint32_t off = 0u;
++	uint32_t idx = 0u;
++	/* SDM660 sdhci-msm-v5 without CQE/V4EN uses 12-byte ADMA2 64-bit descriptors (3 u32s). */
++	while (off < bytes && idx < R11_ADMA_DESC_COUNT) {
++		uint32_t chunk = bytes - off;
++		if (chunk > 4096u) chunk = 4096u;
++		uint64_t pa = (uint64_t)ml_static_vtop((vm_offset_t)(uintptr_t)(buf + off));
++		int last = (off + chunk >= bytes);
++		r11_adma_desc[idx * 3u + 0u] = (last ? 0x23u : 0x21u) | (chunk << 16);
++		r11_adma_desc[idx * 3u + 1u] = (uint32_t)(pa & 0xffffffffull);
++		r11_adma_desc[idx * 3u + 2u] = (uint32_t)(pa >> 32);
++		off += chunk;
++		idx++;
++	}
++	FlushPoC_DcacheRegion((vm_offset_t)(uintptr_t)r11_adma_desc, (idx * 12u + 63u) & ~63u);
++	return (uint64_t)ml_static_vtop((vm_offset_t)(uintptr_t)r11_adma_desc);
++}
++
++static void
++r11_adma_set_dma_sel(uint8_t bus_hc1)
++{
++	hc_wr8(SDHCI_HOST_CONTROL, (uint8_t)(bus_hc1 | 0x18u)); /* ADMA2 64-bit */
++}
++
++static void
++r11_adma_restore_pio_hc1(uint8_t bus_hc1)
++{
++	hc_wr8(SDHCI_HOST_CONTROL, bus_hc1);
++}
++
++static int
++r11_adma_xfer_cmd(unsigned cmd_idx, uint32_t arg, uint32_t blksz, uint32_t nblks,
++                  int is_write, uint8_t *data, uint32_t timeout_ms)
++{
++	uint32_t bytes = blksz * nblks;
++	if (!bytes || bytes > R11_ADMA_MAX_BYTES) return 0x401;
++
++	uint64_t deadline = r11_cntpct() + (uint64_t)timeout_ms * 19200ull;
++	while (hc_rd(SDHCI_PRESENT_STATE) & (SDHCI_CMD_INHIBIT | SDHCI_DATA_INHIBIT)) {
++		if (r11_cntpct() > deadline) return 0x402;
++	}
++
++	if (is_write) {
++		memcpy(r11_adma_buf, data, bytes);
++	}
++	FlushPoC_DcacheRegion((vm_offset_t)(uintptr_t)r11_adma_buf, (bytes + 63u) & ~63u);
++	uint64_t dphys = r11_adma_build_desc(r11_adma_buf, bytes);
++
++	uint8_t saved_hc1 = hc_rd8(SDHCI_HOST_CONTROL);
++	r11_adma_set_dma_sel((uint8_t)(saved_hc1 & ~SDHCI_HC_DMA_MASK));
++
++	hc_wr8(SDHCI_TIMEOUT_CONTROL, 0x0eu);
++	hc_wr(SDHCI_INT_STATUS, 0xffffffffu);
++	hc_wr16(SDHCI_BLOCK_SIZE, (uint16_t)blksz);
++	if (su.v4) {
++		hc_wr(SDHCI_DMA_ADDRESS, nblks);
++	} else {
++		hc_wr16(SDHCI_BLOCK_COUNT, (uint16_t)nblks);
++	}
++	hc_wr(SDHCI_ADMA_ADDRESS, (uint32_t)(dphys & 0xffffffffull));
++	hc_wr(SDHCI_ADMA_ADDRESS_HI, (uint32_t)(dphys >> 32));
++
++	uint16_t tm = (uint16_t)(SDHCI_TM_DMA_EN | SDHCI_TM_BLKCNT_EN);
++	if (!is_write) tm |= SDHCI_TM_READ;
++	if (nblks > 1u) {
++		tm |= SDHCI_TM_MULTI;
++		if (!is_write) tm |= SDHCI_TM_AUTO_CMD12;
++	}
++	hc_wr16(SDHCI_TRANSFER_MODE, tm);
++	hc_wr(SDHCI_ARGUMENT, arg);
++	hc_wr16(SDHCI_COMMAND, SDHCI_CMD(cmd_idx,
++	    SDHCI_CMD_RESP_R48 | SDHCI_CMD_CRC | SDHCI_CMD_INDEX | SDHCI_CMD_DATA));
++
++	uint32_t s = 0;
++	while (1) {
++		s = hc_rd(SDHCI_INT_STATUS);
++		if (s & SDHCI_INT_ERROR) {
++			r11_emmc_last_adma_err = (s & 0xffff0000u) | ((hc_rd(0x54u) & 0xffu) << 8) |
++			    (hc_rd(MSM_CORE_ADMA_ERR0) & 0xffu);
++			hc_wr(SDHCI_INT_STATUS, 0xffffffffu);
++			r11_adma_restore_pio_hc1((uint8_t)(saved_hc1 & ~SDHCI_HC_DMA_MASK));
++			r11_emmc_swrst_cmddat();
++			return 0x410;
++		}
++		if (s & SDHCI_INT_TX_COMPLETE) {
++			break;
++		}
++		if (r11_cntpct() > deadline) {
++			r11_emmc_last_adma_err = s;
++			r11_adma_restore_pio_hc1((uint8_t)(saved_hc1 & ~SDHCI_HC_DMA_MASK));
++			r11_emmc_swrst_cmddat();
++			return 0x411;
++		}
++	}
++	hc_wr(SDHCI_INT_STATUS, 0xffffffffu);
++	r11_adma_restore_pio_hc1((uint8_t)(saved_hc1 & ~SDHCI_HC_DMA_MASK));
++
++	if (!is_write) {
++		FlushPoC_DcacheRegion((vm_offset_t)(uintptr_t)r11_adma_buf, (bytes + 63u) & ~63u);
++		memcpy(data, r11_adma_buf, bytes);
++	}
++	return 0;
++}
++
++static int
++r11_adma_read_multi(uint64_t lba, uint32_t n, uint8_t *buf)
++{
++	r11_emmc_in_flight = 1u;
++	r11_emmc_last_lba = (uint32_t)lba;
++	r11_emmc_last_n = n;
++	unsigned cmd = (n > 1u) ? 18u : 17u;
++	int rc = r11_adma_xfer_cmd(cmd, (uint32_t)lba, EMMC_BLOCK, n, 0, buf, 500u);
++	r11_emmc_in_flight = 0u;
++	return rc;
++}
++
++static int
++r11_adma_write_chunk_locked(uint64_t lba, uint32_t n, const uint8_t *buf)
++{
++	r11_emmc_in_flight = 2u;
++	r11_emmc_last_lba = (uint32_t)lba;
++	r11_emmc_last_n = n;
++	int err = r11_emmc_wait_ready_us(1000000u);
++	if (err) { r11_emmc_in_flight = 0u; return err; }
++	if (n > 1u) {
++		err = r11_emmc_cmd_short(23, n, 0, NULL);
++		if (err) { r11_emmc_in_flight = 0u; return err; }
++		err = r11_emmc_wait_idle_us(500000u);
++		if (err) { r11_emmc_in_flight = 0u; return err; }
++	}
++	unsigned cmd = (n > 1u) ? 25u : 24u;
++	uint32_t tmo = 1000u + n * 20u;
++	err = r11_adma_xfer_cmd(cmd, (uint32_t)lba, EMMC_BLOCK, n, 1, (uint8_t *)(uintptr_t)buf, tmo);
++	if (err) { r11_emmc_in_flight = 0u; return err; }
++	err = r11_emmc_wait_idle_us(1000000u);
++	if (err) { r11_emmc_swrst_cmddat(); r11_emmc_in_flight = 0u; return err; }
++	err = r11_emmc_wait_ready_us(1000000u);
++	r11_emmc_in_flight = 0u;
++	return err;
++}
++
++static int
++r11_msm_poll_ck_out(uint32_t want)
++{
++	for (uint32_t i = 0; i < 50u; i++) {
++		uint32_t v = hc_rd(MSM_CORE_DLL_CONFIG);
++		if (((v & MSM_CK_OUT_EN) ? 1u : 0u) == want) return 0;
++		delay(1);
++	}
++	return -1;
++}
++
++static int
++r11_msm_init_cm_dll(uint32_t clk_hz)
++{
++	uint32_t v = hc_rd(MSM_CORE_VENDOR_SPEC);
++	v &= ~MSM_CLK_PWRSAVE;
++	hc_wr(MSM_CORE_VENDOR_SPEC, v);
++
++	uint32_t mci_ver = hc_rd(MSM_CORE_MCI_VERSION);
++	int use_14lpp = (((mci_ver >> 28) & 0xfu) == 1u && (mci_ver & 0xffu) >= 0x42u);
++	if (use_14lpp) {
++		v = hc_rd(MSM_CORE_DLL_CONFIG) & ~MSM_CK_OUT_EN;
++		hc_wr(MSM_CORE_DLL_CONFIG, v);
++		hc_wr(MSM_CORE_DLL_CONFIG_2, hc_rd(MSM_CORE_DLL_CONFIG_2) | MSM_DLL_CLOCK_DISABLE);
++	}
++
++	v = hc_rd(MSM_CORE_DLL_CONFIG) | MSM_DLL_RST;
++	hc_wr(MSM_CORE_DLL_CONFIG, v);
++	v |= MSM_DLL_PDN;
++	hc_wr(MSM_CORE_DLL_CONFIG, v);
++
++	uint32_t mclk_freq = 7u;
++	if (clk_hz <= 112000000u) mclk_freq = 0u;
++	else if (clk_hz <= 125000000u) mclk_freq = 1u;
++	else if (clk_hz <= 137000000u) mclk_freq = 2u;
++	else if (clk_hz <= 150000000u) mclk_freq = 3u;
++	else if (clk_hz <= 162000000u) mclk_freq = 4u;
++	else if (clk_hz <= 175000000u) mclk_freq = 5u;
++	else if (clk_hz <= 187000000u) mclk_freq = 6u;
++
++	v = (hc_rd(MSM_CORE_DLL_CONFIG) & ~MSM_CMUX_PHASE_MASK) | (mclk_freq << MSM_CMUX_PHASE_SHIFT);
++	hc_wr(MSM_CORE_DLL_CONFIG, v);
++
++	if (use_14lpp) {
++		uint32_t c2 = hc_rd(MSM_CORE_DLL_CONFIG_2);
++		uint32_t mul = (c2 & MSM_FLL_CYCLE_CNT) ? 8u : 4u;
++		uint32_t mclk2 = (uint32_t)(((uint64_t)clk_hz * mul + 9600000ull) / 19200000ull);
++		c2 = (c2 & ~(0xffu << 10)) | (mclk2 << 10);
++		hc_wr(MSM_CORE_DLL_CONFIG_2, c2);
++		delay(5);
++	}
++
++	v = hc_rd(MSM_CORE_DLL_CONFIG) & ~MSM_DLL_RST;
++	hc_wr(MSM_CORE_DLL_CONFIG, v);
++	v &= ~MSM_DLL_PDN;
++	hc_wr(MSM_CORE_DLL_CONFIG, v);
++	if (use_14lpp) {
++		v = (hc_rd(MSM_CORE_DLL_CONFIG) & ~MSM_CMUX_PHASE_MASK) | (mclk_freq << MSM_CMUX_PHASE_SHIFT);
++		hc_wr(MSM_CORE_DLL_CONFIG, v);
++		hc_wr(MSM_CORE_DLL_CONFIG_2, hc_rd(MSM_CORE_DLL_CONFIG_2) & ~MSM_DLL_CLOCK_DISABLE);
++	}
++	v = hc_rd(MSM_CORE_DLL_CONFIG) | MSM_DLL_EN;
++	hc_wr(MSM_CORE_DLL_CONFIG, v);
++	v |= MSM_CK_OUT_EN;
++	hc_wr(MSM_CORE_DLL_CONFIG, v);
++
++	for (uint32_t i = 0; i < 100u; i++) {
++		if (hc_rd(MSM_CORE_DLL_STATUS) & MSM_DLL_LOCK) return 0;
++		delay(1);
++	}
++	return -1;
++}
++
++static int
++r11_msm_config_cm_dll_phase(uint8_t phase)
++{
++	static const uint8_t grey[16] = {
++		0x0, 0x1, 0x3, 0x2, 0x6, 0x7, 0x5, 0x4,
++		0xc, 0xd, 0xf, 0xe, 0xa, 0xb, 0x9, 0x8
++	};
++	uint32_t v = hc_rd(MSM_CORE_DLL_CONFIG);
++	v &= ~(MSM_CDR_EN | MSM_CK_OUT_EN);
++	v |= (MSM_CDR_EXT_EN | MSM_DLL_EN);
++	hc_wr(MSM_CORE_DLL_CONFIG, v);
++	if (r11_msm_poll_ck_out(0u) != 0) return -1;
++
++	v = hc_rd(MSM_CORE_DLL_CONFIG);
++	v &= ~MSM_CDR_SELEXT_MASK;
++	v |= ((uint32_t)grey[phase & 0xfu] << MSM_CDR_SELEXT_SHIFT);
++	hc_wr(MSM_CORE_DLL_CONFIG, v);
++
++	v |= MSM_CK_OUT_EN;
++	hc_wr(MSM_CORE_DLL_CONFIG, v);
++	if (r11_msm_poll_ck_out(1u) != 0) return -2;
++
++	v = hc_rd(MSM_CORE_DLL_CONFIG);
++	v |= MSM_CDR_EN;
++	v &= ~MSM_CDR_EXT_EN;
++	hc_wr(MSM_CORE_DLL_CONFIG, v);
++	return 0;
++}
++
++static int
++r11_pick_best_phase(uint32_t mask)
++{
++	int best_start = -1, best_len = 0;
++	for (int s = 0; s < 16; s++) {
++		if (!((mask >> s) & 1u)) continue;
++		int len = 0;
++		while (len < 16 && ((mask >> ((s + len) & 15)) & 1u)) len++;
++		if (len > best_len) { best_len = len; best_start = s; }
++	}
++	if (best_len <= 0) return -1;
++	int pick = (best_len * 3) / 4;
++	if (pick > 0) pick--;
++	return (best_start + pick) & 15;
++}
++
++static void
++r11_emmc_try_hs200_locked(vm_offset_t gcc, uint8_t bus_hc1, const uint8_t *ref_lba1)
++{
++	int hs200_en = 1;
++	(void)PE_parse_boot_argn("r11-hs2", &hs200_en, sizeof(hs200_en));
++	if (!hs200_en) {
++		r11_emmc_native_err = 0x500;
++		return;
++	}
++	if (!gcc || bus_hc1 != 0x20u) {
++		r11_emmc_native_err = 0x501;
++		return;
++	}
++	/* Ensure GPLL4 (1536 MHz) is enabled & locked (separate 4K mappings: gcc is only 0x20000) */
++	vm_offset_t g4_ena = ml_io_map(0x00152000u, 0x1000u);
++	vm_offset_t g4_mode = ml_io_map(0x00177000u, 0x1000u);
++	if (!g4_ena || !g4_mode) {
++		r11_emmc_native_err = 0x509;
++		return;
++	}
++	*(volatile uint32_t *)g4_ena |= (1u << 4);
++	uint32_t g4 = 0;
++	for (uint32_t i = 0; i < 20u; i++) {
++		delay(10);
++		g4 = *(volatile uint32_t *)g4_mode;
++		if ((g4 & 0xc0000000u) != 0u) break;
++	}
++	r11_emmc_gpll4_mode = g4;
++	if ((g4 & 0xc0000000u) == 0u) {
++		r11_emmc_native_err = 0x502;
++		return;
++	}
++
++	uint32_t saved_gcc = *(volatile uint32_t *)(gcc + 0x16030u);
++	uint16_t saved_hc2 = hc_rd16(SDHCI_HOST_CONTROL2);
++	uint8_t  saved_hc1 = hc_rd8(SDHCI_HOST_CONTROL);
++	uint32_t saved_vs  = hc_rd(MSM_CORE_VENDOR_SPEC);
++	uint32_t saved_vs3 = hc_rd(MSM_CORE_VENDOR_SPEC3);
++	uint32_t resp[4];
++
++	/* 1. Switch card EXT_CSD[185] HS_TIMING = 2 (HS200) */
++	if (r11_emmc_wait_ready_us(500000u) != 0) {
++		r11_emmc_native_err = 0x503;
++		return;
++	}
++	if (emmc_cmd(6, 0x03b90200u,
++	    SDHCI_CMD_RESP_R48B | SDHCI_CMD_CRC | SDHCI_CMD_INDEX, resp, NULL, 0) != 0) {
++		r11_emmc_native_err = 0x504;
++		return;
++	}
++	delay(2000);
++	(void)r11_emmc_wait_ready_us(500000u);
++
++	/* 2. Host vendor mux + SDR104 + 1.8V + GPLL4/8 (192 MHz) */
++	hc_wr(MSM_CORE_VENDOR_SPEC3, saved_vs3 & ~MSM_PWRSAVE_DLL);
++	uint32_t vs = saved_vs;
++	vs &= ~(MSM_MCLK_SEL_MASK | MSM_HC_SELECT_IN_EN | MSM_HC_SELECT_IN_MASK | MSM_CLK_PWRSAVE);
++	vs |= MSM_MCLK_SEL_DFLT;
++	hc_wr(MSM_CORE_VENDOR_SPEC, vs);
++	hc_wr16(SDHCI_HOST_CONTROL2, (uint16_t)((saved_hc2 & ~0x0007u) | 0x000bu));
++	hc_wr8(SDHCI_HOST_CONTROL, bus_hc1);
++
++	if (r11_gcc_set_cfg(gcc, 0x0000050fu) != 0) {
++		r11_emmc_native_err = 0x505;
++		goto revert;
++	}
++	r11_emmc_enable_int_status();
++
++	if (r11_msm_init_cm_dll(192000000u) != 0) {
++		r11_emmc_native_err = 0x506;
++		goto revert;
++	}
++
++	/* 3. Sweep all 16 DLL phases with CMD21 128-byte tuning block */
++	uint32_t mask = 0u;
++	uint8_t tbuf[128];
++	for (uint8_t p = 0; p < 16u; p++) {
++		if (r11_msm_config_cm_dll_phase(p) != 0) continue;
++		bzero(tbuf, sizeof(tbuf));
++		if (r11_adma_xfer_cmd(21u, 0u, 128u, 1u, 0, tbuf, 100u) == 0 &&
++		    memcmp(tbuf, r11_tuning_pattern_8bit, sizeof(r11_tuning_pattern_8bit)) == 0) {
++			mask |= (1u << p);
++		}
++	}
++	r11_emmc_tune_mask = mask;
++	int best_p = r11_pick_best_phase(mask);
++	r11_emmc_tune_phase = best_p;
++	if (best_p < 0 || r11_msm_config_cm_dll_phase((uint8_t)best_p) != 0) {
++		r11_emmc_native_err = 0x507;
++		goto revert;
++	}
++
++	/* 4. Verify LBA1 + 64 KiB + 256 KiB ADMA2 read matches PIO baseline */
++	static uint8_t chk1[512];
++	static uint8_t chk64[64 * 1024];
++	static uint8_t chk256[256 * 1024];
++	if (r11_adma_read_multi(1u, 1u, chk1) != 0 ||
++	    memcmp(chk1, ref_lba1, 512u) != 0 ||
++	    r11_adma_read_multi(0u, 128u, chk64) != 0 ||
++	    memcmp(chk64 + 512u, ref_lba1, 512u) != 0) {
++		r11_emmc_native_err = 0x508;
++		goto revert;
++	}
++	if (r11_adma_read_multi(0u, 512u, chk256) == 0 &&
++	    memcmp(chk256, chk64, 64u * 1024u) == 0) {
++		r11_emmc_adma_256k = 1u;
++		r11_emmc_max_blks = 512u;
++	} else {
++		r11_emmc_adma_256k = 0u;
++		r11_emmc_max_blks = 128u;
++	}
++
++	r11_emmc_gcc_cfg = *(volatile uint32_t *)(gcc + 0x16030u);
++	r11_emmc_dll_cfg = hc_rd(MSM_CORE_DLL_CONFIG);
++	r11_emmc_dll_st  = hc_rd(MSM_CORE_DLL_STATUS);
++	r11_emmc_vspec   = hc_rd(MSM_CORE_VENDOR_SPEC);
++	r11_emmc_vspec3  = hc_rd(MSM_CORE_VENDOR_SPEC3);
++	r11_emmc_hc2_cur = hc_rd16(SDHCI_HOST_CONTROL2);
++	qcom_emmc_hc1    = hc_rd8(SDHCI_HOST_CONTROL);
++	sirius_emmc_clock = hc_rd16(SDHCI_CLOCK_CONTROL);
++	r11_emmc_last_adma_err = 0u;
++	r11_emmc_mode = 2u; /* ADMA2-HS200-192MHz */
++	r11_emmc_native_err = 0u;
++	return;
++
++revert:
++	(void)r11_emmc_swrst_cmddat();
++	(void)r11_gcc_set_cfg(gcc, saved_gcc & 0x0010371fu);
++	hc_wr(MSM_CORE_VENDOR_SPEC, saved_vs);
++	hc_wr(MSM_CORE_VENDOR_SPEC3, saved_vs3);
++	hc_wr16(SDHCI_HOST_CONTROL2, saved_hc2);
++	hc_wr8(SDHCI_HOST_CONTROL, saved_hc1);
++	r11_emmc_enable_int_status();
++	(void)emmc_cmd(6, 0x03b90100u,
++	    SDHCI_CMD_RESP_R48B | SDHCI_CMD_CRC | SDHCI_CMD_INDEX, resp, NULL, 0);
++	delay(2000);
++	r11_emmc_gcc_cfg = *(volatile uint32_t *)(gcc + 0x16030u);
++	r11_emmc_dll_cfg = hc_rd(MSM_CORE_DLL_CONFIG);
++	r11_emmc_dll_st  = hc_rd(MSM_CORE_DLL_STATUS);
++	r11_emmc_vspec   = hc_rd(MSM_CORE_VENDOR_SPEC);
++	r11_emmc_vspec3  = hc_rd(MSM_CORE_VENDOR_SPEC3);
++	r11_emmc_hc2_cur = hc_rd16(SDHCI_HOST_CONTROL2);
++}
++
++int qcom_emmc_bench_read_16m(void);
++int
++qcom_emmc_bench_read_16m(void)
++{
++	static uint8_t bbuf[256u * 1024u];
++	uint64_t lba = 0xa70000ull; /* start of userdata (read-only) */
++	uint32_t total_bytes = 16u * 1024u * 1024u;
++	uint32_t done = 0u;
++	int err = 0;
++	if (!qcom_emmc_part_ok) {
++		r11_emmc_bench_err = 0x400u;
++		return 0x400;
++	}
++	const volatile uint64_t *lp = (const volatile uint64_t *)&qcom_emmc_lock;
++	r11_emmc_l0 = lp[0];
++	r11_emmc_l1 = lp[1];
++	if (!qcom_emmc_early && !lck_mtx_try_lock(&qcom_emmc_lock)) {
++		r11_emmc_bench_err = 0x4ffu;
++		return 0x4ff;
++	}
++	if (!r11_boost_done) { r11_emmc_boost_locked(); r11_boost_done = 1; }
++	uint64_t t0 = r11_cntpct();
++	uint64_t wall_end = t0 + 4ull * 19200000ull;
++	uint32_t maxb = r11_emmc_max_blks ? r11_emmc_max_blks : 128u;
++	while (done < total_bytes) {
++		uint32_t n = maxb;
++		if (r11_emmc_mode >= 1u) {
++			err = r11_adma_read_multi(lba, n, bbuf);
++		} else {
++			err = r11_pio_read_multi(lba, 128u, bbuf);
++			n = 128u;
++		}
++		if (err) break;
++		lba += n;
++		done += n * EMMC_BLOCK;
++		if (r11_cntpct() > wall_end) { err = 0x4feu; break; }
++	}
++	uint64_t dt = r11_cntpct() - t0;
++	r11_emmc_bench_bytes = done;
++	r11_emmc_bench_ticks = dt;
++	r11_emmc_bench_err = (uint32_t)err;
++	if (!qcom_emmc_early) lck_mtx_unlock(&qcom_emmc_lock);
++	return err;
++}
++
+ static int r11_clk_boosted = 0;
+ 
+ static void
+ r11_emmc_enable_int_status(void)
+ {
+ 	hc_wr16(SDHCI_INT_ENABLE, SDHCI_INT_CMD_COMPLETE | SDHCI_INT_TX_COMPLETE |
+-	    SDHCI_INT_BUF_WRITE_RDY | SDHCI_INT_BUF_RDY | SDHCI_INT_ERROR);
++	    SDHCI_INT_DMA | SDHCI_INT_BUF_WRITE_RDY | SDHCI_INT_BUF_RDY | SDHCI_INT_ERROR);
+ 	hc_wr16(SDHCI_SIGNAL_ENABLE, 0xffffu);
+ 	hc_wr16(0x38, 0);
+ 	hc_wr16(0x3a, 0);
+@@ -2749,6 +3319,23 @@
+ 			r11_emmc_gcc_cfg = *(volatile uint32_t *)(gcc + 0x16030);
+ 			qcom_emmc_hc1 = hc_rd8(SDHCI_HOST_CONTROL);
+ 			sirius_emmc_clock = hc_rd16(SDHCI_CLOCK_CONTROL);
++			r11_emmc_best_hc1 = best_hc1;
++			r11_emmc_enable_int_status();
++			/* Verify ADMA2 at 50 MHz against PIO LBA1 */
++			if (r11_pio_read_one(1, probe_blk) == 0 && memcmp(probe_blk, "EFI PART", 8) == 0) {
++				static uint8_t abuf[2048];
++				if (r11_adma_read_multi(1, 4, abuf) == 0 && memcmp(abuf, probe_blk, 512) == 0) {
++					r11_emmc_mode = 1u; /* ADMA2-50 */
++					r11_emmc_try_hs200_locked(gcc, best_hc1, probe_blk);
++				} else {
++					r11_emmc_native_err = 0x4f1;
++				}
++			}
++			r11_emmc_vspec = hc_rd(MSM_CORE_VENDOR_SPEC);
++			r11_emmc_vspec3 = hc_rd(MSM_CORE_VENDOR_SPEC3);
++			r11_emmc_hc2_cur = hc_rd16(SDHCI_HOST_CONTROL2);
++			r11_boost_done = 1;
++			return;
+ 		}
+ 	}
+ 	r11_emmc_enable_int_status();
+@@ -2761,35 +3348,68 @@
+-	if (!qcom_emmc_early) lck_mtx_lock(&qcom_emmc_lock);
++	if (!qcom_emmc_early) { lck_mtx_lock(&qcom_emmc_lock); r11_emmc_ltag = 10u; }
+-	r11_emmc_boost_locked();
++	if (!r11_boost_done) { r11_emmc_ltag = 11u; r11_emmc_boost_locked(); r11_boost_done = 1; }
+ 	uint64_t t0 = r11_cntpct();
+ 	uint32_t total = count;
++	r11_emmc_ltag = 1u;
++	r11_emmc_lsub = 101u;
++	r11_emmc_lcnt++;
+ 	while (count > 0) {
++		if (r11_emmc_mode >= 1u) {
++			uint32_t maxb = r11_emmc_max_blks ? r11_emmc_max_blks : 128u;
++			uint32_t n = count > maxb ? maxb : count;
++			r11_emmc_lsub = 102u;
++			err = r11_adma_read_multi(lba, n, buf);
++			r11_emmc_lsub = 103u;
++			if (!err) {
++				r11_emmc_adma_rd_ok++;
++				r11_emmc_c18_ok++;
++				lba += n;
++				buf += (uint64_t)n * EMMC_BLOCK;
++				count -= n;
++				continue;
++			}
++			r11_emmc_adma_rd_fb++;
++			if (r11_emmc_adma_rd_ok == 0u && r11_emmc_adma_rd_fb >= 3u) {
++				r11_emmc_mode = 0u;
++			}
++		}
+ 		uint32_t n = count > 128u ? 128u : count;
+ 		if (n > 1) {
++			r11_emmc_lsub = 104u;
+ 			err = r11_pio_read_multi(lba, n, buf);
++			r11_emmc_lsub = 105u;
+ 			if (!err) {
+ 				r11_emmc_c18_ok++;
+ 				lba += n;
+ 				buf += (uint64_t)n * EMMC_BLOCK;
+ 				count -= n;
+ 				continue;
+ 			}
+ 			r11_emmc_c18_fb++;
+ 		}
+ 		for (int tries = 0; tries < 4; tries++) {
+ 			err = r11_pio_read_one(lba, buf);
+ 			if (!err) break;
+ 			hc_wr8(SDHCI_SOFTWARE_RESET, 0x06u);
+ 			delay(1000);
+ 		}
+ 		if (err) break;
+ 		lba++;
+ 		buf += EMMC_BLOCK;
+ 		count--;
+ 	}
+ 	if (!err && total > 0) {
+ 		r11_emmc_rd_bytes += (uint64_t)total * EMMC_BLOCK;
+ 		r11_emmc_rd_ticks += (r11_cntpct() - t0);
+ 	}
++	r11_emmc_ltag = 0u;
+-	if (!qcom_emmc_early) lck_mtx_unlock(&qcom_emmc_lock);
++	if (!qcom_emmc_early) {
++		lck_mtx_unlock(&qcom_emmc_lock);
++		uint64_t post_u = ((const volatile uint64_t *)&qcom_emmc_lock)[1];
++		if (post_u != 0ull) {
++			r11_emmc_native_err = 0x999u;
++			r11_emmc_last_adma_err = (uint32_t)(post_u & 0xffffffffull);
++		}
++	}
++	r11_emmc_ucnt++;
+ 	return err;
+ }
+@@ -3223,7 +3843,9 @@
+ 	tested = 1;
+ 	if (!qcom_emmc_early) lck_mtx_lock(&qcom_emmc_lock);
++	r11_emmc_ltag = 2u;
+ 	r11_emmc_boost_locked();
+ 	if (qcom_emmc_raw_part_lba != R11_UD_START_LBA) {
+ 		r11_rw_err = 0x390u;
+ 		r11_rw_ok = 0u;
++		r11_emmc_ltag = 0u;
+ 		if (!qcom_emmc_early) lck_mtx_unlock(&qcom_emmc_lock);
+@@ -3274,6 +3896,17 @@
+ 	if (!err && r11_pio_read_multi(R11_SCRATCH_START_LBA, 8u, chk) == 0 &&
+ 	    memcmp(pat, chk, 8u * 512u) == 0) {
+ 		r11_rw_ok = 2u;
++		if (r11_emmc_mode >= 1u) {
++			for (uint32_t b = 0; b < 8u; b++) {
++				r11_scratch_pattern((uint32_t *)(pat + b * 512u), 0x241c2503u, b,
++				    (uint32_t)(R11_SCRATCH_START_LBA + b));
++			}
++			if (r11_adma_write_chunk_locked(R11_SCRATCH_START_LBA, 8u, pat) == 0 &&
++			    r11_adma_read_multi(R11_SCRATCH_START_LBA, 8u, chk) == 0 &&
++			    memcmp(pat, chk, 8u * 512u) == 0) {
++				r11_emmc_adma_wr_qualified = 1;
++			}
++		}
+ 	} else {
+ 		/* Leave single-block pattern intact for TWRP cross-reset verification. */
+ 		r11_rw_err = err ? (uint32_t)err : 0x394ffu;
+@@ -3309,46 +3942,71 @@
+ 	if (!qcom_emmc_early) lck_mtx_lock(&qcom_emmc_lock);
++	r11_emmc_ltag = 40u;
+ 	if (r11_rw_ok == 0u || !r11_emmc_write_allowed_locked(lba, count)) {
+ 		r11_rw_last_err = (r11_rw_ok == 0u) ? 0x302u : 0x301u;
++		r11_emmc_ltag = 0u;
+ 		if (!qcom_emmc_early) lck_mtx_unlock(&qcom_emmc_lock);
+ 		return (int)r11_rw_last_err;
+ 	}
+-	r11_emmc_boost_locked();
++	if (!r11_boost_done) { r11_emmc_boost_locked(); r11_boost_done = 1; }
+ 	uint64_t t0 = r11_cntpct();
+ 	uint32_t total = count;
++	r11_emmc_ltag = 4u;
++	r11_emmc_lsub = 401u;
++	r11_emmc_lcnt++;
+ 	while (count > 0u) {
++		if (r11_emmc_adma_wr_qualified && r11_emmc_mode >= 1u && count > 1u) {
++			uint32_t n = (count > 256u) ? 256u : count;
++			r11_emmc_lsub = 402u;
++			err = r11_adma_write_chunk_locked(lba, n, buf);
++			r11_emmc_lsub = 403u;
++			if (!err) {
++				r11_emmc_adma_wr_ok++;
++				r11_emmc_c25_ok++;
++				lba += n;
++				buf += (uint64_t)n * EMMC_BLOCK;
++				count -= n;
++				continue;
++			}
++			r11_emmc_adma_wr_fb++;
++			r11_rw_last_err = (uint32_t)err;
++		}
+ 		uint32_t n = (count > 64u) ? 64u : count;
+ 		if (n > 1u && r11_rw_ok >= 2u) {
++			r11_emmc_lsub = 404u;
+ 			err = r11_pio_write_chunk_locked(lba, n, buf);
++			r11_emmc_lsub = 405u;
+ 			if (!err) {
+ 				r11_emmc_c25_ok++;
+ 				lba += n;
+ 				buf += (uint64_t)n * EMMC_BLOCK;
+ 				count -= n;
+ 				continue;
+ 			}
+ 			r11_emmc_c25_fb++;
+ 			r11_rw_last_err = (uint32_t)err;
+ 		}
+ 		for (int tries = 0; tries < 2; tries++) {
+ 			err = r11_pio_write_chunk_locked(lba, 1u, buf);
+ 			if (!err) {
+ 				break;
+ 			}
+ 			r11_emmc_swrst_cmddat();
+ 			delay(1000);
+ 		}
+ 		if (err) {
+ 			r11_rw_last_err = (uint32_t)err;
+ 			break;
+ 		}
+ 		lba++;
+ 		buf += EMMC_BLOCK;
+ 		count--;
+ 	}
+ 	if (!err && total > 0u) {
+ 		r11_emmc_wr_bytes += (uint64_t)total * EMMC_BLOCK;
+ 		r11_emmc_wr_ticks += (r11_cntpct() - t0);
+ 	}
++	r11_emmc_ltag = 0u;
+ 	if (!qcom_emmc_early) lck_mtx_unlock(&qcom_emmc_lock);
++	r11_emmc_ucnt++;
+ 	return err;
+ }
+@@ -3361,5 +4019,7 @@
+ 	if (!qcom_emmc_early) lck_mtx_lock(&qcom_emmc_lock);
++	r11_emmc_ltag = 5u;
+ 	int err = r11_emmc_flush_locked();
++	r11_emmc_ltag = 0u;
+ 	if (!qcom_emmc_early) lck_mtx_unlock(&qcom_emmc_lock);
+ 	return err;
+ }
